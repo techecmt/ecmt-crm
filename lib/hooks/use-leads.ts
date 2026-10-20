@@ -36,6 +36,31 @@ const LEADS_KEY = ["leads"] as const;
 /** Sentinel used inside counsellorIds to match leads with no assigned counsellor. */
 export const UNASSIGNED_COUNSELLOR = "unassigned";
 
+/** Sentinel used inside collegeIds to match leads with no college. */
+export const UNASSIGNED_COLLEGE = "unassigned";
+
+/**
+ * Empty selection means every record, including ones with no college or counsellor.
+ * Selecting every real id means the same thing, so missing values stay included.
+ * A partial selection includes missing values only when the unassigned sentinel is present.
+ */
+export function resolveNullableSelection(
+  selected: string[],
+  allRealIds: string[],
+  unassigned: string,
+): string[] | undefined {
+  if (selected.length === 0) return undefined;
+  const includeUnassigned = selected.includes(unassigned);
+  const realSelected = selected.filter((id) => id !== unassigned);
+  const coversAll =
+    allRealIds.length > 0 && allRealIds.every((id) => realSelected.includes(id));
+  if (coversAll) return undefined;
+  if (includeUnassigned) {
+    return realSelected.length > 0 ? [unassigned, ...realSelected] : [unassigned];
+  }
+  return realSelected;
+}
+
 /** PostgREST returns at most this many rows per request unless paginated. */
 export const LEADS_FETCH_BATCH_SIZE = 1000;
 
@@ -97,6 +122,18 @@ export type LeadsPaginatedResult = {
 type LeadStatusRow = { status: LeadStatus };
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
+function applyNullableIdFilter(query: any, column: string, ids: string[], unassigned: string) {
+  const includeUnassigned = ids.includes(unassigned);
+  const realIds = ids.filter((id) => id !== unassigned);
+  if (includeUnassigned && realIds.length > 0) {
+    return query.or(`${column}.in.(${realIds.join(",")}),${column}.is.null`);
+  }
+  if (includeUnassigned) return query.is(column, null);
+  if (realIds.length === 0) return query;
+  return query.in(column, realIds);
+}
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
 function applyLeadFilters(query: any, filters: LeadFilters) {
   let q = query;
 
@@ -111,7 +148,7 @@ function applyLeadFilters(query: any, filters: LeadFilters) {
     q = q.eq("source", filters.source);
   }
   if (filters.collegeIds && filters.collegeIds.length > 0) {
-    q = q.in("college_id", filters.collegeIds);
+    q = applyNullableIdFilter(q, "college_id", filters.collegeIds, UNASSIGNED_COLLEGE);
   } else if (filters.collegeId && filters.collegeId !== "all") {
     q = q.eq("college_id", filters.collegeId);
   }
@@ -121,17 +158,12 @@ function applyLeadFilters(query: any, filters: LeadFilters) {
     q = q.eq("interested_course", filters.course);
   }
   if (filters.counsellorIds && filters.counsellorIds.length > 0) {
-    const includeUnassigned = filters.counsellorIds.includes(UNASSIGNED_COUNSELLOR);
-    const realIds = filters.counsellorIds.filter((id) => id !== UNASSIGNED_COUNSELLOR);
-    if (includeUnassigned && realIds.length > 0) {
-      q = q.or(
-        `assigned_counsellor.in.(${realIds.join(",")}),assigned_counsellor.is.null`,
-      );
-    } else if (includeUnassigned) {
-      q = q.is("assigned_counsellor", null);
-    } else {
-      q = q.in("assigned_counsellor", realIds);
-    }
+    q = applyNullableIdFilter(
+      q,
+      "assigned_counsellor",
+      filters.counsellorIds,
+      UNASSIGNED_COUNSELLOR,
+    );
   } else if (filters.counsellorId && filters.counsellorId !== "all") {
     q = q.eq("assigned_counsellor", filters.counsellorId);
   }

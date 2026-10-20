@@ -58,7 +58,13 @@ import {
   ReportPrintable,
 } from "@/components/reports/report-printable";
 import { useColleges } from "@/lib/hooks/use-colleges";
-import { useLeads, type LeadWithRelations } from "@/lib/hooks/use-leads";
+import {
+  resolveNullableSelection,
+  UNASSIGNED_COLLEGE,
+  UNASSIGNED_COUNSELLOR,
+  useLeads,
+  type LeadWithRelations,
+} from "@/lib/hooks/use-leads";
 import { useProfiles } from "@/lib/hooks/use-profiles";
 import {
   downloadExcel,
@@ -774,28 +780,43 @@ export function LeadFunnelReportsClient({
   const [toDate, setToDate] = React.useState(format(now, "yyyy-MM-dd"));
   const [collegeIds, setCollegeIds] = React.useState<string[]>([]);
   const [sources, setSources] = React.useState<LeadSource[]>([]);
-  // Default to the logged-in user's own pipeline. Admins can add more via the
-  // Counsellor filter; non-admins stay scoped to themselves.
-  const [counsellorIds, setCounsellorIds] = React.useState<string[]>([currentUserId]);
+  // Admins start on every lead, including ones with no counsellor.
+  // Non-admins stay scoped to themselves.
+  const defaultCounsellorIds = isAdmin ? [] : [currentUserId];
+  const [counsellorIds, setCounsellorIds] = React.useState<string[]>(defaultCounsellorIds);
   const [appliedFilters, setAppliedFilters] = React.useState(() => ({
     fromDate: format(subDays(now, 29), "yyyy-MM-dd"),
     toDate: format(now, "yyyy-MM-dd"),
     collegeIds: [] as string[],
     sources: [] as LeadSource[],
-    counsellorIds: [currentUserId],
+    counsellorIds: defaultCounsellorIds,
   }));
 
-  const leadsQuery = useLeads({
-    collegeIds: appliedFilters.collegeIds.length > 0 ? appliedFilters.collegeIds : undefined,
-    sources: appliedFilters.sources.length > 0 ? appliedFilters.sources : undefined,
-    counsellorIds: isAdmin
-      ? appliedFilters.counsellorIds.length > 0
-        ? appliedFilters.counsellorIds
-        : undefined
-      : [currentUserId],
-  });
   const collegesQuery = useColleges();
   const profilesQuery = useProfiles();
+  const counsellorOptions = (profilesQuery.data ?? []).filter(
+    (profile) =>
+      profile.is_active &&
+      ["counsellor", "admission_manager", "management", "super_admin"].includes(profile.role),
+  );
+  const collegeQueryIds = resolveNullableSelection(
+    appliedFilters.collegeIds,
+    (collegesQuery.data ?? []).map((college) => college.id),
+    UNASSIGNED_COLLEGE,
+  );
+  const counsellorQueryIds = isAdmin
+    ? resolveNullableSelection(
+        appliedFilters.counsellorIds,
+        counsellorOptions.map((profile) => profile.id),
+        UNASSIGNED_COUNSELLOR,
+      )
+    : [currentUserId];
+
+  const leadsQuery = useLeads({
+    collegeIds: collegeQueryIds,
+    sources: appliedFilters.sources.length > 0 ? appliedFilters.sources : undefined,
+    counsellorIds: counsellorQueryIds,
+  });
 
   const leads = React.useMemo(() => {
     const all = leadsQuery.data ?? [];
@@ -1035,33 +1056,21 @@ export function LeadFunnelReportsClient({
   const registrations =
     funnelRows.find((r) => r.key === "registrations")?.count ?? 0;
 
-  const counsellorOptions = (profilesQuery.data ?? []).filter(
-    (p) =>
-      p.is_active &&
-      ["counsellor", "admission_manager", "management", "super_admin"].includes(p.role),
-  );
-
   const filterSummary = React.useMemo(() => {
-    const collegeLabels =
-      appliedFilters.collegeIds.length > 0
-        ? appliedFilters.collegeIds.map(
-            (id) => collegesQuery.data?.find((c) => c.id === id)?.name ?? id,
-          )
-        : [];
+    const collegeLabels = (collegeQueryIds ?? []).map((id) =>
+      id === UNASSIGNED_COLLEGE
+        ? "Unassigned"
+        : (collegesQuery.data?.find((college) => college.id === id)?.name ?? id),
+    );
     const sourceLabels =
       appliedFilters.sources.length > 0
         ? appliedFilters.sources.map((src) => LEAD_SOURCE_LABELS[src])
         : [];
-    const selectedCounsellorIds = isAdmin
-      ? appliedFilters.counsellorIds
-      : [currentUserId];
-    const counsellorLabels =
-      selectedCounsellorIds.length > 0
-        ? selectedCounsellorIds.map((id) => {
-            const profile = counsellorOptions.find((p) => p.id === id);
-            return profile?.full_name || profile?.email || id;
-          })
-        : [];
+    const counsellorLabels = (counsellorQueryIds ?? []).map((id) => {
+      if (id === UNASSIGNED_COUNSELLOR) return "Unassigned";
+      const profile = counsellorOptions.find((profile) => profile.id === id);
+      return profile?.full_name || profile?.email || id;
+    });
 
     return joinFilterParts([
       `Period: ${appliedFilters.fromDate} to ${appliedFilters.toDate}`,
@@ -1072,11 +1081,13 @@ export function LeadFunnelReportsClient({
         : null,
     ]);
   }, [
-    appliedFilters,
+    appliedFilters.fromDate,
+    appliedFilters.toDate,
+    appliedFilters.sources,
+    collegeQueryIds,
     collegesQuery.data,
     counsellorOptions,
-    currentUserId,
-    isAdmin,
+    counsellorQueryIds,
   ]);
 
   const handleExportExcel = () =>
@@ -1133,10 +1144,13 @@ export function LeadFunnelReportsClient({
           <div className="grid w-full gap-1 sm:w-auto">
             <label className="text-xs text-muted-foreground">College</label>
             <MultiSelectFilter
-              options={(collegesQuery.data ?? []).map((college) => ({
-                value: college.id,
-                label: college.name,
-              }))}
+              options={[
+                { value: UNASSIGNED_COLLEGE, label: "Unassigned" },
+                ...(collegesQuery.data ?? []).map((college) => ({
+                  value: college.id,
+                  label: college.name,
+                })),
+              ]}
               selected={collegeIds}
               onChange={setCollegeIds}
               placeholder="All colleges"
@@ -1164,10 +1178,13 @@ export function LeadFunnelReportsClient({
             <div className="grid w-full gap-1 sm:w-auto">
               <label className="text-xs text-muted-foreground">Counsellor</label>
               <MultiSelectFilter
-                options={counsellorOptions.map((p) => ({
-                  value: p.id,
-                  label: p.full_name || p.email,
-                }))}
+                options={[
+                  { value: UNASSIGNED_COUNSELLOR, label: "Unassigned" },
+                  ...counsellorOptions.map((profile) => ({
+                    value: profile.id,
+                    label: profile.full_name || profile.email,
+                  })),
+                ]}
                 selected={counsellorIds}
                 onChange={setCounsellorIds}
                 placeholder="All counsellors"
@@ -1195,11 +1212,20 @@ export function LeadFunnelReportsClient({
             type="button"
             variant="outline"
             onClick={() => {
-              setFromDate(format(subDays(now, 29), "yyyy-MM-dd"));
-              setToDate(format(now, "yyyy-MM-dd"));
+              const nextFrom = format(subDays(now, 29), "yyyy-MM-dd");
+              const nextTo = format(now, "yyyy-MM-dd");
+              setFromDate(nextFrom);
+              setToDate(nextTo);
               setCollegeIds([]);
               setSources([]);
-              setCounsellorIds([currentUserId]);
+              setCounsellorIds(defaultCounsellorIds);
+              setAppliedFilters({
+                fromDate: nextFrom,
+                toDate: nextTo,
+                collegeIds: [],
+                sources: [],
+                counsellorIds: defaultCounsellorIds,
+              });
             }}
           >
             Reset filters
