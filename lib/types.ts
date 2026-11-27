@@ -115,7 +115,8 @@ export type AppModule =
   | "users"
   | "settings"
   | "whatsapp"
-  | "events";
+  | "events"
+  | "class_recordings";
 
 export const APP_MODULE_LABELS: Record<AppModule, string> = {
   dashboard: "Dashboard",
@@ -130,6 +131,7 @@ export const APP_MODULE_LABELS: Record<AppModule, string> = {
   settings: "Settings",
   whatsapp: "WhatsApp",
   events: "Events & News",
+  class_recordings: "Class recordings",
 };
 
 export const ALL_MODULES: AppModule[] = Object.keys(APP_MODULE_LABELS) as AppModule[];

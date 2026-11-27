@@ -84,9 +84,9 @@ CREATE TABLE IF NOT EXISTS public.class_recordings (
 
   -- Storage (GCS) — never exposed to the browser directly.
   -- Object names are permanent: the upload account cannot delete or overwrite.
-  -- Course mapping happens later in this table, so the path does not include
-  -- college or intake. Layout (Asia/Singapore year and month of recording_start):
-  --   recordings/{yyyy}/{mm}/{meeting_uuid}/{recording_file_id}.mp4
+  -- Layout (Asia/Singapore date of recording_start). The course code is read
+  -- from the Zoom meeting title. The file name is the meeting id and title:
+  --   {COURSE}/{yyyy-mm-dd}/{meeting_name} {Mon D, YYYY}.mp4
   -- Bucket: edusphere-class-recordings in asia-southeast1.
   gcs_bucket text,
   gcs_object text,

@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import {
   RECORDINGS_BUCKET,
-  classRecordingObjectPath,
+  classRecordingObjectPaths,
 } from "@/lib/recordings/object-path";
 import {
   readZoomEvent,
@@ -64,6 +64,15 @@ export async function POST(request: NextRequest) {
     return NextResponse.json({ status: "received", recordings: 0 });
   }
 
+  const objectPaths = classRecordingObjectPaths(
+    event.files.map((file) => ({
+      recordingFileId: file.recordingFileId,
+      recordingStart: file.recordingStart,
+      meetingId: file.meetingId,
+      topic: file.topic,
+      recordingType: file.recordingType,
+    })),
+  );
   const rows = event.files.map((file) => ({
     zoom_meeting_uuid: file.meetingUuid,
     zoom_meeting_id: file.meetingId,
@@ -78,11 +87,7 @@ export async function POST(request: NextRequest) {
     duration_seconds: file.durationSeconds,
     status: "pending",
     gcs_bucket: RECORDINGS_BUCKET,
-    gcs_object: classRecordingObjectPath({
-      recordingStart: file.recordingStart,
-      meetingUuid: file.meetingUuid,
-      recordingFileId: file.recordingFileId,
-    }),
+    gcs_object: objectPaths.get(file.recordingFileId),
   }));
 
   const { error: recordingError } = await supabase
