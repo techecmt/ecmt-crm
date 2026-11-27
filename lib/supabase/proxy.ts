@@ -96,6 +96,8 @@ export async function updateSession(request: NextRequest) {
     pathname.startsWith("/api/public/widget") ||
     pathname.startsWith("/api/public/callback-requests") ||
     pathname.startsWith("/api/public/classroom-rentals") ||
+    pathname.startsWith("/api/public/recordings") ||
+    pathname.startsWith("/share/recordings") ||
     (pathname.startsWith("/api/messaging/campaigns/") && pathname.endsWith("/run")) ||
     pathname === "/classroom-rental" ||
     pathname === "/widget" ||
