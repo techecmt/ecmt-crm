@@ -31,7 +31,13 @@ export type RecordingLinkSummary = {
   id: string;
   nodeId: string;
   nodeName: string;
+  nodePath: string;
   kind: "folder" | "file";
+  /** The course folder's code, used to show staff only their own courses' links. */
+  courseCode: string | null;
+  studentName: string | null;
+  /** Full link; null for links made before addresses were kept. */
+  url: string | null;
   tokenHint: string | null;
   expiresAt: string;
   revokedAt: string | null;
@@ -172,9 +178,11 @@ export async function deleteNode(id: string): Promise<void> {
 export async function createShareLink(input: {
   nodeId: string;
   expiresAt: string;
+  studentName: string;
   createdBy: string;
   origin: string;
 }): Promise<{ url: string; expiresAt: string }> {
+  const studentName = cleanStudentName(input.studentName);
   const expiresAt = new Date(input.expiresAt);
   if (Number.isNaN(expiresAt.getTime()) || expiresAt.getTime() <= Date.now()) {
     throw new Error("Choose an expiry date in the future");
@@ -190,6 +198,8 @@ export async function createShareLink(input: {
     node_id: input.nodeId,
     token_hash: tokenHash,
     token_hint: token.slice(-4),
+    token,
+    student_name: studentName,
     expires_at: expiresAt.toISOString(),
     created_by: input.createdBy,
   });
@@ -200,12 +210,12 @@ export async function createShareLink(input: {
   };
 }
 
-export async function listShareLinks(): Promise<RecordingLinkSummary[]> {
+export async function listShareLinks(origin: string): Promise<RecordingLinkSummary[]> {
   const supabase = createAdminClient();
   const [{ data: links, error }, { data: views, error: viewError }, rows] = await Promise.all([
     supabase
       .from("recording_share_links")
-      .select("id, node_id, token_hint, expires_at, revoked_at, created_at")
+      .select("id, node_id, token, token_hint, student_name, expires_at, revoked_at, created_at")
       .order("created_at", { ascending: false }),
     supabase.from("recording_share_views").select("share_link_id, ip"),
     loadRows(),
@@ -213,6 +223,7 @@ export async function listShareLinks(): Promise<RecordingLinkSummary[]> {
   if (error) throw new Error(error.message);
   if (viewError) throw new Error(viewError.message);
   const names = new Map(rows.map((row) => [row.id, row]));
+  const nodes = rows.map(toNode);
   const ipsByLink = new Map<string, { opens: number; ips: Set<string> }>();
   for (const view of views ?? []) {
     const id = view.share_link_id as string;
@@ -235,7 +246,11 @@ export async function listShareLinks(): Promise<RecordingLinkSummary[]> {
       id: link.id as string,
       nodeId: link.node_id as string,
       nodeName: node?.name ?? "Deleted item",
+      nodePath: node ? pathOf(link.node_id as string, nodes).slice(0, -1).join(" / ") : "",
       kind: node?.kind ?? "file",
+      courseCode: courseCodeOf(link.node_id as string, nodes),
+      studentName: (link.student_name as string | null) ?? null,
+      url: link.token ? `${origin}/share/recordings/${link.token as string}` : null,
       tokenHint: (link.token_hint as string | null) ?? null,
       expiresAt,
       revokedAt,
@@ -256,8 +271,51 @@ export async function setShareLinkStatus(id: string, status: "active" | "revoked
   if (error) throw new Error(error.message);
 }
 
+export async function setShareLinkStudent(id: string, name: string): Promise<void> {
+  const studentName = cleanStudentName(name);
+  const supabase = createAdminClient();
+  const { error } = await supabase
+    .from("recording_share_links")
+    .update({ student_name: studentName })
+    .eq("id", id);
+  if (error) throw new Error(error.message);
+}
+
+/** The course code of a link's item, or undefined when the link does not exist. */
+export async function shareLinkCourse(id: string): Promise<string | null | undefined> {
+  const supabase = createAdminClient();
+  const { data, error } = await supabase
+    .from("recording_share_links")
+    .select("node_id")
+    .eq("id", id)
+    .maybeSingle();
+  if (error) throw new Error(error.message);
+  if (!data) return undefined;
+  const rows = await loadRows();
+  return courseCodeOf(data.node_id as string, rows.map(toNode));
+}
+
+export async function nodeCourse(nodeId: string): Promise<string | null> {
+  const rows = await loadRows();
+  return courseCodeOf(nodeId, rows.map(toNode));
+}
+
+export async function setShareLinkExpiry(id: string, expiresAt: string): Promise<void> {
+  const when = new Date(expiresAt);
+  if (Number.isNaN(when.getTime()) || when.getTime() <= Date.now()) {
+    throw new Error("Choose an expiry date in the future");
+  }
+  const supabase = createAdminClient();
+  const { error } = await supabase
+    .from("recording_share_links")
+    .update({ expires_at: when.toISOString() })
+    .eq("id", id);
+  if (error) throw new Error(error.message);
+}
+
 export async function openShare(token: string, visit: Visit): Promise<{
   root: { id: string; kind: "folder" | "file"; name: string };
+  expiresAt: string;
   nodes: Array<{ id: string; parentId: string | null; kind: "folder" | "file"; name: string; size: number | null }>;
 } | null> {
   const link = await findActiveLink(token);
@@ -274,6 +332,7 @@ export async function openShare(token: string, visit: Visit): Promise<{
   await recordView(link.id, root.id, visit);
   return {
     root: { id: root.id, kind: root.kind, name: root.name },
+    expiresAt: link.expiresAt,
     nodes: visible.map((node) => ({
       id: node.id,
       parentId: node.id === root.id ? null : node.parentId,
@@ -288,6 +347,7 @@ export async function sharedFileObject(
   token: string,
   nodeId: string,
   visit: Visit,
+  options: { record?: boolean } = {},
 ): Promise<{ name: string; object: string } | null> {
   const link = await findActiveLink(token);
   if (!link) return null;
@@ -298,7 +358,8 @@ export async function sharedFileObject(
   if (!isWithinNode(nodeId, link.nodeId, nodes)) return null;
   const file = rows.find((row) => row.id === nodeId && row.kind === "file" && row.gcs_object);
   if (!file?.gcs_object) return null;
-  await recordView(link.id, nodeId, visit);
+  // A URL refresh mid-playback is the same viewing, so it is not counted again.
+  if (options.record !== false) await recordView(link.id, nodeId, visit);
   return { name: file.name, object: file.gcs_object };
 }
 
@@ -323,7 +384,9 @@ export async function staffFileObject(nodeId: string): Promise<{ name: string; o
 
 type Visit = { ip: string; userAgent: string | null };
 
-async function findActiveLink(token: string): Promise<{ id: string; nodeId: string } | null> {
+async function findActiveLink(
+  token: string,
+): Promise<{ id: string; nodeId: string; expiresAt: string } | null> {
   const tokenHash = createHash("sha256").update(token).digest("hex");
   const supabase = createAdminClient();
   const { data, error } = await supabase
@@ -334,7 +397,11 @@ async function findActiveLink(token: string): Promise<{ id: string; nodeId: stri
   if (error || !data) return null;
   if (data.revoked_at) return null;
   if (new Date(data.expires_at as string).getTime() <= Date.now()) return null;
-  return { id: data.id as string, nodeId: data.node_id as string };
+  return {
+    id: data.id as string,
+    nodeId: data.node_id as string,
+    expiresAt: data.expires_at as string,
+  };
 }
 
 async function recordView(linkId: string, nodeId: string, visit: Visit): Promise<void> {
@@ -345,6 +412,39 @@ async function recordView(linkId: string, nodeId: string, visit: Visit): Promise
     ip: visit.ip.slice(0, 80),
     user_agent: visit.userAgent?.slice(0, 300) ?? null,
   });
+}
+
+function cleanStudentName(value: string): string {
+  const name = value.replace(/\s+/g, " ").trim();
+  if (!name) throw new Error("Enter the student's name");
+  if (name.length > 120) throw new Error("Keep the student's name under 120 characters");
+  return name;
+}
+
+function courseCodeOf(nodeId: string, nodes: LibraryNode[]): string | null {
+  const byId = new Map(nodes.map((node) => [node.id, node]));
+  let code: string | null = null;
+  let current = byId.get(nodeId);
+  const seen = new Set<string>();
+  while (current && !seen.has(current.id)) {
+    seen.add(current.id);
+    if (current.sourceCode) code = current.sourceCode;
+    current = current.parentId ? byId.get(current.parentId) : undefined;
+  }
+  return code;
+}
+
+function pathOf(nodeId: string, nodes: LibraryNode[]): string[] {
+  const byId = new Map(nodes.map((node) => [node.id, node]));
+  const names: string[] = [];
+  let current = byId.get(nodeId);
+  const seen = new Set<string>();
+  while (current && !seen.has(current.id)) {
+    seen.add(current.id);
+    names.unshift(current.name);
+    current = current.parentId ? byId.get(current.parentId) : undefined;
+  }
+  return names;
 }
 
 function assertFolderDestination(parentId: string | null, rows: NodeRow[]): void {
