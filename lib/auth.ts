@@ -25,6 +25,7 @@ const MODULE_HOME_PATHS: Partial<Record<AppModule, string>> = {
   settings: "/dashboard/settings",
   whatsapp: "/dashboard/whatsapp",
   class_recordings: "/dashboard/class-recordings",
+  certificates: "/dashboard/certificates",
 };
 
 /** Safe default home — works for every role (Dashboard nav is super-admin only). */
