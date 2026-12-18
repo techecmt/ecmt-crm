@@ -2,7 +2,7 @@ import { createHash, createSign } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 
-import { RECORDINGS_BUCKET } from "@/lib/recordings/object-path";
+import { RECORDINGS_BUCKET } from "./object-path.ts";
 
 type ServiceAccount = {
   client_email: string;
@@ -10,6 +10,7 @@ type ServiceAccount = {
 };
 
 let cachedToken: { value: string; at: number } | null = null;
+let cachedWriteToken: { value: string; at: number } | null = null;
 
 export async function listRecordingObjects(): Promise<Array<{ name: string; size: number }>> {
   const token = await getGcsAccessToken();
@@ -76,6 +77,65 @@ export function signRecordingReadUrl(object: string, expiresSeconds = 60 * 60): 
   return `https://${host}${path}?${canonicalQuery}&X-Goog-Signature=${signature}`;
 }
 
+export async function startRecordingUpload(object: string, size: number): Promise<string> {
+  const token = await getGcsWriteToken();
+  const url = new URL(
+    `https://storage.googleapis.com/upload/storage/v1/b/${RECORDINGS_BUCKET}/o`,
+  );
+  url.searchParams.set("uploadType", "resumable");
+  url.searchParams.set("name", object);
+  url.searchParams.set("ifGenerationMatch", "0");
+  const res = await fetch(url, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${token}`,
+      "Content-Type": "application/json; charset=UTF-8",
+      "X-Upload-Content-Type": "video/mp4",
+      "X-Upload-Content-Length": String(size),
+    },
+    body: JSON.stringify({ contentType: "video/mp4" }),
+  });
+  const session = res.headers.get("location");
+  if (!res.ok || !session) {
+    throw new Error("Could not start the upload");
+  }
+  return session;
+}
+
+export async function putRecordingUploadChunk(
+  sessionUrl: string,
+  bytes: Uint8Array,
+  range: { start: number; end: number; total: number },
+): Promise<"continue" | "done"> {
+  const res = await fetch(sessionUrl, {
+    method: "PUT",
+    headers: {
+      "Content-Type": "video/mp4",
+      "Content-Length": String(bytes.byteLength),
+      "Content-Range": `bytes ${range.start}-${range.end}/${range.total}`,
+    },
+    body: new Blob([new Uint8Array(bytes)]),
+  });
+  await res.arrayBuffer().catch(() => undefined);
+  if (res.status === 308) return "continue";
+  if (res.ok) return "done";
+  throw new Error("The upload was interrupted");
+}
+
+export async function recordingObjectSize(object: string): Promise<number | null> {
+  const token = await getGcsAccessToken();
+  const url = `https://storage.googleapis.com/storage/v1/b/${RECORDINGS_BUCKET}/o/${encodeURIComponent(object)}?fields=size`;
+  const res = await fetch(url, { headers: { Authorization: `Bearer ${token}` } });
+  if (res.status === 404) {
+    await res.body?.cancel();
+    return null;
+  }
+  const body = (await res.json()) as { size?: string; error?: { message?: string } };
+  if (!res.ok) throw new Error(body.error?.message || "Could not check the upload");
+  const size = Number(body.size);
+  return Number.isFinite(size) ? size : null;
+}
+
 async function getGcsAccessToken(): Promise<string> {
   if (cachedToken && Date.now() - cachedToken.at < 50 * 60 * 1000) return cachedToken.value;
   const account = loadServiceAccount();
@@ -106,6 +166,38 @@ async function getGcsAccessToken(): Promise<string> {
   if (!res.ok || !body.access_token) throw new Error("Could not sign in to Cloud Storage");
   cachedToken = { value: body.access_token, at: Date.now() };
   return cachedToken.value;
+}
+
+async function getGcsWriteToken(): Promise<string> {
+  if (cachedWriteToken && Date.now() - cachedWriteToken.at < 50 * 60 * 1000) return cachedWriteToken.value;
+  const account = loadServiceAccount();
+  const now = Math.floor(Date.now() / 1000);
+  const header = Buffer.from(JSON.stringify({ alg: "RS256", typ: "JWT" })).toString("base64url");
+  const claim = Buffer.from(
+    JSON.stringify({
+      iss: account.client_email,
+      scope: "https://www.googleapis.com/auth/devstorage.read_write",
+      aud: "https://oauth2.googleapis.com/token",
+      iat: now,
+      exp: now + 3600,
+    }),
+  ).toString("base64url");
+  const signer = createSign("RSA-SHA256");
+  signer.update(`${header}.${claim}`);
+  signer.end();
+  const assertion = `${header}.${claim}.${signer.sign(account.private_key).toString("base64url")}`;
+  const res = await fetch("https://oauth2.googleapis.com/token", {
+    method: "POST",
+    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({
+      grant_type: "urn:ietf:params:oauth:grant-type:jwt-bearer",
+      assertion,
+    }),
+  });
+  const body = (await res.json()) as { access_token?: string };
+  if (!res.ok || !body.access_token) throw new Error("Could not sign in to Cloud Storage");
+  cachedWriteToken = { value: body.access_token, at: Date.now() };
+  return cachedWriteToken.value;
 }
 
 function loadServiceAccount(): ServiceAccount {

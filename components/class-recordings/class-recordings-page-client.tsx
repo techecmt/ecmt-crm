@@ -1,6 +1,7 @@
 "use client";
 
 import * as React from "react";
+import { usePathname, useRouter } from "next/navigation";
 import {
   ArrowDown,
   ArrowUp,
@@ -20,12 +21,14 @@ import {
   Search,
   Share2,
   Trash2,
+  Upload,
   Users,
   X,
 } from "lucide-react";
 import { toast } from "sonner";
 
 import { formatDay, formatSize, sortByName } from "@/components/class-recordings/format";
+import { UPLOAD_CHUNK_BYTES } from "@/lib/recordings/upload";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
@@ -88,6 +91,7 @@ type LinkRow = {
 type Sort = { key: "name" | "size"; dir: "asc" | "desc" };
 
 const ROOT = "root";
+const RECORDINGS_PATH = "/dashboard/class-recordings";
 
 export function ClassRecordingsPageClient({
   canManageAccess,
@@ -98,7 +102,11 @@ export function ClassRecordingsPageClient({
   const [links, setLinks] = React.useState<LinkRow[] | null>(null);
   const [error, setError] = React.useState<string | null>(null);
   const [notice, setNotice] = React.useState<string | null>(null);
-  const [folderId, setFolderId] = React.useState<string | null>(null);
+  const router = useRouter();
+  const pathname = usePathname();
+  const requestedFolder = folderFromPathname(pathname);
+  /** Set while a click, rename, or move has not caught up with the address yet. */
+  const [pendingFolderId, setPendingFolderId] = React.useState<string | null | undefined>(undefined);
   const [query, setQuery] = React.useState("");
   const [sort, setSort] = React.useState<Sort>({ key: "name", dir: "asc" });
   const [playing, setPlaying] = React.useState<Node | null>(null);
@@ -113,6 +121,10 @@ export function ClassRecordingsPageClient({
   const [moveId, setMoveId] = React.useState<string | null>(null);
   const [shareNode, setShareNode] = React.useState<Node | null>(null);
   const [deleteNode, setDeleteNode] = React.useState<Node | null>(null);
+  const fileInputRef = React.useRef<HTMLInputElement>(null);
+  const [uploads, setUploads] = React.useState<
+    Array<{ id: string; name: string; progress: number; error: string | null }>
+  >([]);
 
   const load = React.useCallback(async () => {
     const res = await fetch("/api/class-recordings");
@@ -139,6 +151,73 @@ export function ClassRecordingsPageClient({
   }, [load, loadLinks]);
 
   const all = React.useMemo(() => nodes ?? [], [nodes]);
+  const folderId = React.useMemo(() => {
+    if (!nodes) return null;
+    if (
+      pendingFolderId !== undefined &&
+      (pendingFolderId === null || nodes.some((node) => node.id === pendingFolderId && node.kind === "folder"))
+    ) {
+      return pendingFolderId;
+    }
+    return requestedFolder ? resolveFolderId(nodes, requestedFolder) : null;
+  }, [nodes, pendingFolderId, requestedFolder]);
+
+  const syncFolderUrl = React.useCallback(
+    (id: string | null, mode: "push" | "replace", source: Node[] = all) => {
+      const path = folderUrlPath(source, id);
+      if (path === requestedFolder) return;
+      const url = path
+        ? `${RECORDINGS_PATH}/${path.split("/").map(encodeURIComponent).join("/")}`
+        : RECORDINGS_PATH;
+      if (mode === "replace") router.replace(url, { scroll: false });
+      else router.push(url, { scroll: false });
+    },
+    [all, requestedFolder, router],
+  );
+
+  React.useEffect(() => {
+    if (!nodes) return;
+    if (pendingFolderId !== undefined) {
+      if (folderUrlPath(nodes, pendingFolderId) === requestedFolder) setPendingFolderId(undefined);
+      return;
+    }
+    if (!requestedFolder || resolveFolderId(nodes, requestedFolder)) return;
+    router.replace(RECORDINGS_PATH, { scroll: false });
+  }, [nodes, pendingFolderId, requestedFolder, router]);
+
+  function openFolder(id: string | null) {
+    setPendingFolderId(id);
+    setQuery("");
+    syncFolderUrl(id, "push");
+  }
+
+  async function uploadFiles(list: FileList | null) {
+    if (!list || list.length === 0) return;
+    const files = [...list];
+    let saved = 0;
+    for (const file of files) {
+      const id = crypto.randomUUID();
+      setUploads((current) => [...current, { id, name: file.name, progress: 0, error: null }]);
+      try {
+        await sendRecording(file, folderId, (progress) => {
+          setUploads((current) =>
+            current.map((item) => (item.id === id ? { ...item, progress } : item)),
+          );
+        });
+        saved += 1;
+        setUploads((current) => current.filter((item) => item.id !== id));
+      } catch (error) {
+        const message = error instanceof Error ? error.message : "Could not upload the file";
+        setUploads((current) =>
+          current.map((item) => (item.id === id ? { ...item, error: message } : item)),
+        );
+      }
+    }
+    if (saved > 0) {
+      toast.success(saved === 1 ? "Recording uploaded" : `${saved} recordings uploaded`);
+      await load();
+    }
+  }
   const activeLinks = React.useMemo(() => {
     const map = new Map<string, LinkRow[]>();
     for (const link of links ?? []) {
@@ -169,12 +248,8 @@ export function ClassRecordingsPageClient({
   const activeCount = (links ?? []).filter((link) => link.status === "active").length;
 
   function openNode(node: Node) {
-    if (node.kind === "folder") {
-      setFolderId(node.id);
-      setQuery("");
-    } else {
-      setPlaying(node);
-    }
+    if (node.kind === "folder") openFolder(node.id);
+    else setPlaying(node);
   }
 
   async function saveName() {
@@ -194,6 +269,13 @@ export function ClassRecordingsPageClient({
       return;
     }
     toast.success(nameDialog.mode === "create" ? "Folder created" : "Renamed");
+    if (nameDialog.mode === "rename" && nameDialog.id && folderId) {
+      const renamed = all.map((node) => (node.id === nameDialog.id ? { ...node, name } : node));
+      if (breadcrumb(renamed, folderId).some((node) => node.id === nameDialog.id)) {
+        setPendingFolderId(folderId);
+        syncFolderUrl(folderId, "replace", renamed);
+      }
+    }
     setNameDialog(null);
     await load();
   }
@@ -211,6 +293,11 @@ export function ClassRecordingsPageClient({
       return;
     }
     toast.success("Moved");
+    if (folderId && breadcrumb(all, folderId).some((node) => node.id === moveId)) {
+      const moved = all.map((node) => (node.id === moveId ? { ...node, parentId } : node));
+      setPendingFolderId(folderId);
+      syncFolderUrl(folderId, "replace", moved);
+    }
     setMoveId(null);
     await load();
   }
@@ -226,7 +313,10 @@ export function ClassRecordingsPageClient({
       return;
     }
     toast.success("Deleted");
-    if (folderId === deleteNode.id) setFolderId(deleteNode.parentId);
+    if (folderId && breadcrumb(all, folderId).some((node) => node.id === deleteNode.id)) {
+      setPendingFolderId(deleteNode.parentId);
+      syncFolderUrl(deleteNode.parentId, "replace");
+    }
     setDeleteNode(null);
     await load();
   }
@@ -256,6 +346,8 @@ export function ClassRecordingsPageClient({
     />
   );
 
+  const uploading = uploads.some((item) => !item.error);
+
   return (
     <div className="mx-auto flex w-full max-w-6xl flex-col gap-5 p-4 md:p-6">
       <div className="flex flex-wrap items-end justify-between gap-3">
@@ -281,6 +373,10 @@ export function ClassRecordingsPageClient({
                   <Users className="mr-2 h-4 w-4" />
                   Folder access
                 </Button>
+                <Button size="sm" variant="outline" onClick={() => fileInputRef.current?.click()} disabled={uploading}>
+                  <Upload className="mr-2 h-4 w-4" />
+                  {uploading ? "Uploading…" : "Upload"}
+                </Button>
                 <Button size="sm" onClick={() => setNameDialog({ mode: "create", value: "" })}>
                   <FolderPlus className="mr-2 h-4 w-4" />
                   New folder
@@ -296,6 +392,37 @@ export function ClassRecordingsPageClient({
         </p>
       ) : null}
 
+      {uploads.length > 0 ? (
+        <ul className="flex flex-col gap-2">
+          {uploads.map((item) => (
+            <li key={item.id} className="rounded-md border px-3 py-2 text-sm">
+              <div className="flex items-center justify-between gap-3">
+                <span className="min-w-0 truncate">{item.name}</span>
+                {item.error ? (
+                  <button
+                    type="button"
+                    className="shrink-0 text-muted-foreground hover:text-foreground"
+                    aria-label={`Dismiss ${item.name}`}
+                    onClick={() => setUploads((current) => current.filter((row) => row.id !== item.id))}
+                  >
+                    <X className="h-4 w-4" />
+                  </button>
+                ) : (
+                  <span className="shrink-0 tabular-nums text-muted-foreground">{item.progress}%</span>
+                )}
+              </div>
+              {item.error ? (
+                <p className="mt-1 text-destructive">{item.error}</p>
+              ) : (
+                <div className="mt-2 h-1 overflow-hidden rounded-full bg-muted">
+                  <div className="h-full bg-primary" style={{ width: `${item.progress}%` }} />
+                </div>
+              )}
+            </li>
+          ))}
+        </ul>
+      ) : null}
+
       <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
         <nav aria-label="Folder path" className="flex min-h-9 min-w-0 flex-wrap items-center gap-0.5 text-sm">
           {searching ? (
@@ -304,13 +431,13 @@ export function ClassRecordingsPageClient({
             </span>
           ) : (
             <>
-              <CrumbButton current={folderId === null} onClick={() => setFolderId(null)}>
+              <CrumbButton current={folderId === null} onClick={() => openFolder(null)}>
                 All courses
               </CrumbButton>
               {crumbs.map((crumb, index) => (
                 <React.Fragment key={crumb.id}>
                   <ChevronRight className="h-4 w-4 shrink-0 text-muted-foreground/60" />
-                  <CrumbButton current={index === crumbs.length - 1} onClick={() => setFolderId(crumb.id)}>
+                  <CrumbButton current={index === crumbs.length - 1} onClick={() => openFolder(crumb.id)}>
                     {crumb.name}
                   </CrumbButton>
                 </React.Fragment>
@@ -359,13 +486,21 @@ export function ClassRecordingsPageClient({
           <p className="text-sm text-muted-foreground">
             {searching
               ? `Nothing matches “${query.trim()}”. Try part of a course code or a date.`
-              : "This folder is empty. New class recordings appear here after Zoom finishes processing them."}
+              : canManageAccess
+                ? "This folder is empty. Upload an MP4, or create a folder."
+                : "This folder is empty. New class recordings appear here after Zoom finishes processing them."}
           </p>
           {!searching && canManageAccess ? (
-            <Button variant="outline" size="sm" onClick={() => setNameDialog({ mode: "create", value: "" })}>
-              <FolderPlus className="mr-2 h-4 w-4" />
-              New folder
-            </Button>
+            <div className="flex flex-wrap justify-center gap-2">
+              <Button variant="outline" size="sm" onClick={() => fileInputRef.current?.click()} disabled={uploading}>
+                <Upload className="mr-2 h-4 w-4" />
+                Upload
+              </Button>
+              <Button variant="outline" size="sm" onClick={() => setNameDialog({ mode: "create", value: "" })}>
+                <FolderPlus className="mr-2 h-4 w-4" />
+                New folder
+              </Button>
+            </div>
           ) : null}
         </div>
       ) : (
@@ -481,6 +616,19 @@ export function ClassRecordingsPageClient({
         onShare={() => playing && setShareNode(playing)}
         onLinks={() => playing && showLinks(playing)}
         onClose={() => setPlaying(null)}
+      />
+
+      <input
+        ref={fileInputRef}
+        type="file"
+        accept="video/mp4,.mp4"
+        multiple
+        className="hidden"
+        onChange={(event) => {
+          const files = event.target.files;
+          event.target.value = "";
+          void uploadFiles(files);
+        }}
       />
 
       <Dialog open={nameDialog !== null} onOpenChange={(open) => !open && setNameDialog(null)}>
@@ -1557,6 +1705,47 @@ function folderPath(nodes: Node[], id: string | null): string {
     .join(" / ");
 }
 
+/** Path stored after /dashboard/class-recordings so refresh and back reopen the same folder. */
+function folderUrlPath(nodes: Node[], id: string | null): string {
+  if (!id) return "";
+  return breadcrumb(nodes, id)
+    .map((node) => node.name)
+    .join("/");
+}
+
+function folderFromPathname(pathname: string): string {
+  if (!pathname.startsWith(`${RECORDINGS_PATH}/`)) return "";
+  return pathname
+    .slice(RECORDINGS_PATH.length + 1)
+    .split("/")
+    .map((part) => {
+      try {
+        return decodeURIComponent(part);
+      } catch {
+        return part;
+      }
+    })
+    .join("/");
+}
+
+function resolveFolderId(nodes: Node[], path: string): string | null {
+  const parts = path
+    .split("/")
+    .map((part) => part.trim())
+    .filter(Boolean);
+  if (parts.length === 0) return null;
+  let parentId: string | null = null;
+  let current: Node | undefined;
+  for (const part of parts) {
+    current = nodes.find(
+      (node) => node.kind === "folder" && node.parentId === parentId && node.name === part,
+    );
+    if (!current) return null;
+    parentId = current.id;
+  }
+  return current?.id ?? null;
+}
+
 function countFiles(nodes: Node[], folderId: string): number {
   return nodes.filter((node) => node.parentId === folderId && node.kind === "file").length;
 }
@@ -1595,4 +1784,53 @@ function daysFromNow(days: number): string {
   const date = new Date();
   date.setDate(date.getDate() + days);
   return date.toISOString().slice(0, 10);
+}
+
+async function sendRecording(
+  file: File,
+  parentId: string | null,
+  onProgress: (progress: number) => void,
+): Promise<void> {
+  const started = await fetch("/api/class-recordings/upload", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ parentId, fileName: file.name, size: file.size }),
+  });
+  const startBody = (await started.json().catch(() => ({}))) as {
+    sessionUrl?: string;
+    object?: string;
+    name?: string;
+    error?: string;
+  };
+  if (!started.ok || !startBody.sessionUrl || !startBody.object || !startBody.name) {
+    throw new Error(startBody.error || "Could not start the upload");
+  }
+  let offset = 0;
+  while (offset < file.size) {
+    const end = Math.min(offset + UPLOAD_CHUNK_BYTES, file.size);
+    const res = await fetch("/api/class-recordings/upload", {
+      method: "PUT",
+      headers: {
+        "content-range": `bytes ${offset}-${end - 1}/${file.size}`,
+        "x-upload-session": startBody.sessionUrl,
+      },
+      body: file.slice(offset, end),
+    });
+    const body = (await res.json().catch(() => ({}))) as { error?: string };
+    if (!res.ok) throw new Error(body.error || "The upload was interrupted");
+    offset = end;
+    onProgress(Math.round((offset / file.size) * 100));
+  }
+  const finished = await fetch("/api/class-recordings/upload/complete", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      parentId,
+      name: startBody.name,
+      object: startBody.object,
+      size: file.size,
+    }),
+  });
+  const finishBody = (await finished.json().catch(() => ({}))) as { error?: string };
+  if (!finished.ok) throw new Error(finishBody.error || "Could not save the recording");
 }

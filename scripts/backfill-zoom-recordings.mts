@@ -21,7 +21,12 @@ import {
 const KEY_PATH = `${homedir()}/.config/ecmt-crm/gcs-service-account.json`;
 const LOG_PATH = `${homedir()}/.config/ecmt-crm/recording-backfill.jsonl`;
 const FROM = "2025-11-01";
-const TO = "2026-11-27";
+const TO = new Intl.DateTimeFormat("en-CA", {
+  timeZone: "Asia/Singapore",
+  year: "numeric",
+  month: "2-digit",
+  day: "2-digit",
+}).format(new Date());
 
 type ZoomFile = {
   meetingUuid: string;

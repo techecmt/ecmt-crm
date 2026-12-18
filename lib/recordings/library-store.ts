@@ -109,6 +109,39 @@ async function syncRecordingNodes(): Promise<void> {
   }
 }
 
+export async function assertUploadDestination(parentId: string | null, name: string): Promise<string> {
+  const clean = cleanNodeName(name);
+  if (!clean) throw new Error("Use an MP4 file with a name");
+  const rows = await loadRows();
+  assertFolderDestination(parentId, rows);
+  assertSiblingName(rows, parentId, clean, null);
+  return clean;
+}
+
+export async function addUploadedRecording(input: {
+  parentId: string | null;
+  name: string;
+  object: string;
+  size: number;
+  createdBy: string;
+}): Promise<void> {
+  const name = await assertUploadDestination(input.parentId, input.name);
+  const rows = await loadRows();
+  if (rows.some((row) => row.gcs_object === input.object)) {
+    throw new Error("That file is already in the library");
+  }
+  const supabase = createAdminClient();
+  const { error } = await supabase.from("recording_nodes").insert({
+    parent_id: input.parentId,
+    kind: "file",
+    name,
+    gcs_object: input.object,
+    size_bytes: input.size,
+    created_by: input.createdBy,
+  });
+  if (error) throw new Error(folderError(error.message));
+}
+
 export async function createFolder(input: {
   parentId: string | null;
   name: string;
