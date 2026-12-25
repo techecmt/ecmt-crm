@@ -3,10 +3,14 @@ import assert from "node:assert/strict";
 
 import {
   buildTemplateData,
+  fitLimits,
   formatCertificateDate,
+  issuedAtFor,
   knownPlaceholder,
   placeholderName,
   singaporeDate,
+  splitCourseTitle,
+  validateField,
   type IssueSnapshot,
 } from "./template-data.ts";
 
@@ -156,4 +160,37 @@ test("reads source names from the earlier certificate tool", () => {
   });
   assert.deepEqual(missing, []);
   assert.deepEqual(data, { issueDate: "2 July 2026", passportNo: "S1234567A" });
+});
+
+test("splits the course title into award and subject", () => {
+  assert.deepEqual(splitCourseTitle("Advanced Diploma in Nursing Care Assistant (E-Learning)"), {
+    award: "Advanced Diploma",
+    subject: "Nursing Care Assistant (E-Learning)",
+  });
+  // Only the first "in" splits, and "in" inside a word does not.
+  assert.deepEqual(splitCourseTitle("Diploma in Business in Asia"), { award: "Diploma", subject: "Business in Asia" });
+  assert.equal(splitCourseTitle("Training Certificate"), null);
+  const { data } = buildTemplateData({ placeholders: ["awardLevel", "courseSubject"], fields: [], snapshot });
+  assert.deepEqual(data, { awardLevel: "Diploma", courseSubject: "Caregiving" });
+});
+
+test("reads fit limits from text formats", () => {
+  const field = { field_type: "text" as const, source_key: "course.subject", static_value: null, subject_index: null };
+  const fields = [
+    { ...field, placeholder: "{{courseSubject}}", format: "upper fit:41" },
+    { ...field, placeholder: "{{awardLevel}}", source_key: "course.award", format: null },
+  ];
+  assert.deepEqual(fitLimits(fields), { courseSubject: 41 });
+  assert.equal(validateField(fields[0]), null);
+  assert.match(validateField({ ...fields[0], format: "fit:0" }) ?? "", /fit:N/);
+  assert.equal(buildTemplateData({ placeholders: ["courseSubject"], fields, snapshot }).data.courseSubject, "CAREGIVING");
+});
+
+test("turns a chosen issue date into the stored moment", () => {
+  const now = new Date("2026-08-10T17:30:00.000Z"); // 11 August in Singapore
+  assert.equal(issuedAtFor(undefined, now), now.toISOString());
+  assert.equal(issuedAtFor("2026-08-11", now), now.toISOString());
+  assert.equal(singaporeDate(issuedAtFor("2026-08-01", now)), "2026-08-01");
+  assert.throws(() => issuedAtFor("2026-02-31", now), /valid issue date/);
+  assert.throws(() => issuedAtFor("10/08/2026", now), /valid issue date/);
 });

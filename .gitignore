@@ -40,3 +40,7 @@ yarn-error.log*
 # typescript
 *.tsbuildinfo
 next-env.d.ts
+
+# commercially licensed certificate fonts (needed locally to build services/pdf-renderer)
+/services/pdf-renderer/fonts/TrajanPro-*
+/services/pdf-renderer/fonts/Autograf.ttf

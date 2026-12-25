@@ -4,7 +4,7 @@ import { createAdminClient } from "@/lib/supabase/admin";
 import { createClient } from "@/lib/supabase/server";
 
 import { fillDocx, listPlaceholders } from "./docx";
-import { buildTemplateData, type IssueSnapshot, type TemplateField } from "./template-data";
+import { buildTemplateData, fitLimits, type IssueSnapshot, type TemplateField } from "./template-data";
 
 export const TEMPLATES_BUCKET = "certificate-templates";
 export const CERTIFICATES_BUCKET = "certificates";
@@ -35,5 +35,5 @@ export function fillTemplate(source: Uint8Array, fields: TemplateField[], snapsh
   if (missing.length > 0) {
     throw new Error(`The ${label} template has fields with no value: ${missing.join(", ")}`);
   }
-  return fillDocx(source, data);
+  return fillDocx(source, data, fitLimits(fields));
 }

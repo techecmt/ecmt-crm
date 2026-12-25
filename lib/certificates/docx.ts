@@ -66,12 +66,53 @@ export function hasEmbeddedFonts(template: Uint8Array): boolean {
 }
 
 /**
+ * Makes the font smaller in runs whose placeholder gets a value longer than
+ * its limit. Only runs that hold the whole {{placeholder}} and set their own
+ * size are changed.
+ */
+function shrinkLongValues(zip: PizZip, data: Record<string, string>, fit: Record<string, number>) {
+  const scales = Object.entries(fit)
+    .filter(([name, limit]) => (data[name]?.length ?? 0) > limit)
+    .map(([name, limit]) => ({ tag: `{{${name}}}`, scale: limit / data[name].length }));
+  if (scales.length === 0) return;
+  for (const part of Object.keys(zip.files)) {
+    if (!/^word\/(document|header\d*|footer\d*)\.xml$/.test(part)) continue;
+    const xml = zip.file(part)!.asText();
+    const next = xml.replace(/<w:r(?: [^>]*)?><w:rPr>(?:(?!<w:r[ >]|<\/w:r>)[\s\S])*<\/w:r>/g, (run) => {
+      const hit = scales.find(({ tag }) => run.includes(tag));
+      if (!hit) return run;
+      return run.replace(/(<w:szC?s? w:val=")(\d+)(")/g, (_, open: string, size: string, close: string) => {
+        return `${open}${Math.max(1, Math.floor(Number(size) * hit.scale))}${close}`;
+      });
+    });
+    if (next !== xml) zip.file(part, next);
+  }
+}
+
+/** Uses Word's non-breaking hyphen in "E-Learning" and "E-Commerce", so a line never ends in "E-". */
+function keepEWordsWhole(zip: PizZip) {
+  const part = "word/document.xml";
+  const xml = zip.file(part)?.asText();
+  if (!xml) return;
+  const next = xml.replace(/<w:t(?: [^>]*)?>[^<]*<\/w:t>/g, (text) =>
+    text.replace(/\bE-(?=[A-Z][a-z])/g, 'E</w:t><w:noBreakHyphen/><w:t xml:space="preserve">'),
+  );
+  if (next !== xml) zip.file(part, next);
+}
+
+/**
  * Returns the filled document. Throws when a placeholder has no value, so a
  * certificate is never produced with a blank field.
  */
-export function fillDocx(template: Uint8Array, data: Record<string, string>): Uint8Array {
+export function fillDocx(
+  template: Uint8Array,
+  data: Record<string, string>,
+  fit: Record<string, number> = {},
+): Uint8Array {
   const missing = new Set<string>();
-  const doc = new Docxtemplater(toZip(template), {
+  const zip = toZip(template);
+  shrinkLongValues(zip, data, fit);
+  const doc = new Docxtemplater(zip, {
     delimiters: DELIMITERS,
     paragraphLoop: true,
     linebreaks: true,
@@ -84,5 +125,6 @@ export function fillDocx(template: Uint8Array, data: Record<string, string>): Ui
   if (missing.size > 0) {
     throw new Error(`The template needs values for: ${[...missing].join(", ")}`);
   }
+  keepEWordsWhole(doc.getZip());
   return doc.getZip().generate({ type: "uint8array", compression: "DEFLATE" });
 }

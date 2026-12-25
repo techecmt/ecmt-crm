@@ -164,8 +164,11 @@ function safeFileName(value: string): string {
   return value.replace(/[^A-Za-z0-9._-]+/g, "_");
 }
 
-/** Issues one certificate (and mark sheet for graded courses). Never re-issues. */
-export async function issueCertificate(enrollmentId: string): Promise<IssueResult> {
+/**
+ * Issues one certificate (and mark sheet for graded courses). Never re-issues.
+ * issuedAt is the date printed on both documents.
+ */
+export async function issueCertificate(enrollmentId: string, issuedAt = new Date().toISOString()): Promise<IssueResult> {
   const supabase = await createClient();
   const { data: roster, error: rosterError } = await supabase
     .from("cert_batch_roster")
@@ -181,7 +184,6 @@ export async function issueCertificate(enrollmentId: string): Promise<IssueResul
   }
 
   const issueId = randomUUID();
-  const issuedAt = new Date().toISOString();
   const verificationCode = randomBytes(6).toString("hex").toUpperCase();
   const uploaded: string[] = [];
   const admin = createAdminClient();

@@ -72,6 +72,19 @@ export function singaporeDate(iso: string): string {
 }
 
 /**
+ * The moment to store for a chosen issue date (yyyy-mm-dd): now when it is
+ * today in Singapore or not given, otherwise noon in Singapore on that day.
+ */
+export function issuedAtFor(issueDate: string | null | undefined, now = new Date()): string {
+  if (!issueDate || issueDate === singaporeDate(now.toISOString())) return now.toISOString();
+  const noon = /^\d{4}-\d{2}-\d{2}$/.test(issueDate) ? new Date(`${issueDate}T12:00:00+08:00`) : null;
+  if (!noon || Number.isNaN(noon.getTime()) || singaporeDate(noon.toISOString()) !== issueDate) {
+    throw new Error("Choose a valid issue date");
+  }
+  return noon.toISOString();
+}
+
+/**
  * Formats a yyyy-mm-dd date. The format is a date-fns pattern, optionally
  * followed by " upper" (e.g. "d MMMM yyyy upper" -> "5 JANUARY 2026").
  */
@@ -105,12 +118,46 @@ function splitCase(format: string): { pattern: string; upper: boolean } {
   return { pattern: trimmed, upper: false };
 }
 
+/**
+ * Text formats: "upper" or "lower", and "fit:N", alone or together
+ * ("upper fit:40"). fit:N means N characters fit at the template's font size;
+ * longer values are printed smaller so they stay on the line.
+ */
+const TEXT_FORMAT = /^(?:(upper|lower)(?:\s+fit:([1-9]\d*))?|fit:([1-9]\d*))$/i;
+
+function parseTextFormat(format: string | null): { letterCase: string | null; fit: number | null } | null {
+  if (!format?.trim()) return { letterCase: null, fit: null };
+  const match = TEXT_FORMAT.exec(format.trim());
+  if (!match) return null;
+  const fit = match[2] ?? match[3];
+  return { letterCase: match[1]?.toLowerCase() ?? null, fit: fit ? Number(fit) : null };
+}
+
 function applyTextFormat(value: string, format: string | null): string {
-  if (!format) return value;
-  const f = format.trim().toLowerCase();
-  if (f === "upper") return value.toUpperCase();
-  if (f === "lower") return value.toLowerCase();
+  const letterCase = parseTextFormat(format)?.letterCase;
+  if (letterCase === "upper") return value.toUpperCase();
+  if (letterCase === "lower") return value.toLowerCase();
   return value;
+}
+
+/** Placeholder name -> characters that fit at full size, for fields with a "fit:N" format. */
+export function fitLimits(fields: TemplateField[]): Record<string, number> {
+  const limits: Record<string, number> = {};
+  for (const field of fields) {
+    const fit = sourceOption(field)?.text ? parseTextFormat(field.format)?.fit : null;
+    if (fit) limits[placeholderName(field.placeholder)] = fit;
+  }
+  return limits;
+}
+
+/**
+ * Splits a course title at its first " in ":
+ * "Advanced Diploma in Civil Engineering" -> "Advanced Diploma" + "Civil Engineering".
+ * Null when the title has no such split.
+ */
+export function splitCourseTitle(title: string): { award: string; subject: string } | null {
+  const match = /^(.+?)\s+in\s+(.+)$/i.exec(title.trim());
+  return match ? { award: match[1], subject: match[2] } : null;
 }
 
 function moduleAt(snapshot: IssueSnapshot, index: number | null): SnapshotModule | undefined {
@@ -167,6 +214,12 @@ export function resolveFieldValue(field: TemplateField, snapshot: IssueSnapshot)
         snapshot.course.titleOnCertificate || snapshot.course.title,
         field.format,
       );
+    case "course.award":
+    case "course.subject": {
+      const parts = splitCourseTitle(snapshot.course.titleOnCertificate || snapshot.course.title);
+      if (!parts) return null;
+      return applyTextFormat(key === "course.award" ? parts.award : parts.subject, field.format);
+    }
     case "course.code":
       return snapshot.course.code;
     case "institution.name":
@@ -176,7 +229,7 @@ export function resolveFieldValue(field: TemplateField, snapshot: IssueSnapshot)
     case "subject.name":
       return mod ? applyTextFormat(mod.name, field.format) : null;
     case "subject.code":
-      return mod?.code ?? null;
+      return mod ? applyTextFormat(mod.code, field.format) : null;
     default:
       return null;
   }
@@ -195,6 +248,8 @@ const FIXED_PLACEHOLDERS: Record<string, KnownField> = {
   startDate: { field_type: "date", source_key: "intake.start_date", format: DEFAULT_DATE_FORMAT, subject_index: null },
   endDate: { field_type: "date", source_key: "intake.end_date", format: DEFAULT_DATE_FORMAT, subject_index: null },
   courseTitle: { field_type: "text", source_key: "course.title", format: null, subject_index: null },
+  awardLevel: { field_type: "text", source_key: "course.award", format: null, subject_index: null },
+  courseSubject: { field_type: "text", source_key: "course.subject", format: null, subject_index: null },
   courseCode: { field_type: "text", source_key: "course.code", format: null, subject_index: null },
   batchNo: { field_type: "text", source_key: "intake.code", format: null, subject_index: null },
   institution: { field_type: "text", source_key: "institution.name", format: null, subject_index: null },
@@ -265,7 +320,7 @@ export interface SourceOption {
   indexed?: boolean;
   /** Format is a date pattern. */
   date?: boolean;
-  /** Format can be "upper" / "lower". */
+  /** Format can be "upper" / "lower" and "fit:N". */
   text?: boolean;
 }
 
@@ -282,11 +337,13 @@ export const SOURCE_OPTIONS: SourceOption[] = [
   { key: "intake.code", label: "Batch number", field_type: "text" },
   { key: "intake.label", label: "Batch name", field_type: "text" },
   { key: "course.title", label: "Course title", field_type: "text", text: true },
+  { key: "course.award", label: "Award (course title before “in”)", field_type: "text", text: true },
+  { key: "course.subject", label: "Course title after “in”", field_type: "text", text: true },
   { key: "course.code", label: "Course code", field_type: "text" },
   { key: "institution.name", label: "College name", field_type: "text" },
   { key: "grade.letter", label: "Grade of subject…", field_type: "grade", indexed: true },
   { key: "subject.name", label: "Name of subject…", field_type: "subject", indexed: true, text: true },
-  { key: "subject.code", label: "Code of subject…", field_type: "subject", indexed: true },
+  { key: "subject.code", label: "Code of subject…", field_type: "subject", indexed: true, text: true },
   { key: "static", label: "Fixed text", field_type: "static" },
 ];
 
@@ -320,8 +377,8 @@ export function validateField(field: TemplateField): string | null {
       return `${name}: "${field.format}" is not a valid date format`;
     }
   }
-  if (option.text && field.format && !["upper", "lower"].includes(field.format.trim().toLowerCase())) {
-    return `${name}: text format can only be upper or lower`;
+  if (option.text && !parseTextFormat(field.format)) {
+    return `${name}: text format can only be upper or lower, with an optional fit:N`;
   }
   return null;
 }
