@@ -146,20 +146,48 @@ export async function createFolder(input: {
   parentId: string | null;
   name: string;
   createdBy: string;
-}): Promise<void> {
+}): Promise<string> {
   const name = cleanNodeName(input.name);
   if (!name) throw new Error("Enter a folder name without slashes");
   const rows = await loadRows();
   assertFolderDestination(input.parentId, rows);
   assertSiblingName(rows, input.parentId, name, null);
   const supabase = createAdminClient();
-  const { error } = await supabase.from("recording_nodes").insert({
-    parent_id: input.parentId,
-    kind: "folder",
-    name,
-    created_by: input.createdBy,
-  });
-  if (error) throw new Error(folderError(error.message));
+  const { data, error } = await supabase
+    .from("recording_nodes")
+    .insert({
+      parent_id: input.parentId,
+      kind: "folder",
+      name,
+      created_by: input.createdBy,
+    })
+    .select("id")
+    .single();
+  if (error || !data) throw new Error(folderError(error?.message ?? "Could not create the folder"));
+  return data.id as string;
+}
+
+/** Reuse a folder with this name, or create it, so a zip can keep its own folders. */
+export async function ensureFolder(input: {
+  parentId: string | null;
+  name: string;
+  createdBy: string;
+}): Promise<string> {
+  const name = cleanNodeName(input.name);
+  if (!name) throw new Error("Enter a folder name without slashes");
+  const rows = await loadRows();
+  assertFolderDestination(input.parentId, rows);
+  const existing = rows.find(
+    (row) =>
+      !row.deleted_at &&
+      row.parent_id === input.parentId &&
+      row.name.toLowerCase() === name.toLowerCase(),
+  );
+  if (existing) {
+    if (existing.kind !== "folder") throw new Error("An item in this folder already has that name");
+    return existing.id;
+  }
+  return createFolder(input);
 }
 
 export async function renameNode(id: string, name: string): Promise<void> {

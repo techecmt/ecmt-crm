@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 
 import { getCurrentProfile, hasModuleAccess } from "@/lib/auth";
-import { createFolder, deleteNode, moveNode, renameNode } from "@/lib/recordings/library-store";
+import { createFolder, deleteNode, ensureFolder, moveNode, renameNode } from "@/lib/recordings/library-store";
 import { isAdminRole } from "@/lib/types";
 
 async function requireAdmin() {
@@ -19,12 +19,16 @@ export async function POST(request: NextRequest) {
   const body = (await request.json().catch(() => null)) as {
     parentId?: unknown;
     name?: unknown;
+    ensure?: unknown;
   } | null;
   const parentId = typeof body?.parentId === "string" ? body.parentId : null;
   const name = typeof body?.name === "string" ? body.name : "";
   try {
-    await createFolder({ parentId, name, createdBy: auth.profile.id });
-    return NextResponse.json({ ok: true });
+    const id =
+      body?.ensure === true
+        ? await ensureFolder({ parentId, name, createdBy: auth.profile.id })
+        : await createFolder({ parentId, name, createdBy: auth.profile.id });
+    return NextResponse.json({ ok: true, id });
   } catch (error) {
     const message = error instanceof Error ? error.message : "Could not create the folder";
     return NextResponse.json({ error: message }, { status: 400 });

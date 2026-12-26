@@ -29,6 +29,7 @@ import { toast } from "sonner";
 
 import { formatDay, formatSize, sortByName } from "@/components/class-recordings/format";
 import { UPLOAD_CHUNK_BYTES } from "@/lib/recordings/upload";
+import { blobZipSource, listRecordingZip, recordingZipFile } from "@/lib/recordings/zip";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
@@ -191,7 +192,7 @@ export function ClassRecordingsPageClient({
     syncFolderUrl(id, "push");
   }
 
-  async function uploadFiles(list: FileList | null) {
+  async function uploadFiles(list: File[] | FileList | null) {
     if (!list || list.length === 0) return;
     const files = [...list];
     let saved = 0;
@@ -199,12 +200,20 @@ export function ClassRecordingsPageClient({
       const id = crypto.randomUUID();
       setUploads((current) => [...current, { id, name: file.name, progress: 0, error: null }]);
       try {
-        await sendRecording(file, folderId, (progress) => {
-          setUploads((current) =>
-            current.map((item) => (item.id === id ? { ...item, progress } : item)),
-          );
-        });
-        saved += 1;
+        if (recordingZipFile(file.name)) {
+          saved += await sendRecordingZip(file, folderId, (name, progress) => {
+            setUploads((current) =>
+              current.map((item) => (item.id === id ? { ...item, name, progress } : item)),
+            );
+          });
+        } else {
+          await sendRecording(file, folderId, (progress) => {
+            setUploads((current) =>
+              current.map((item) => (item.id === id ? { ...item, progress } : item)),
+            );
+          });
+          saved += 1;
+        }
         setUploads((current) => current.filter((item) => item.id !== id));
       } catch (error) {
         const message = error instanceof Error ? error.message : "Could not upload the file";
@@ -487,7 +496,7 @@ export function ClassRecordingsPageClient({
             {searching
               ? `Nothing matches “${query.trim()}”. Try part of a course code or a date.`
               : canManageAccess
-                ? "This folder is empty. Upload an MP4, or create a folder."
+                ? "This folder is empty. Upload an MP4 or a zip folder, or create a folder."
                 : "This folder is empty. New class recordings appear here after Zoom finishes processing them."}
           </p>
           {!searching && canManageAccess ? (
@@ -621,11 +630,11 @@ export function ClassRecordingsPageClient({
       <input
         ref={fileInputRef}
         type="file"
-        accept="video/mp4,.mp4"
+        accept="video/mp4,.mp4,.zip,application/zip,application/x-zip-compressed"
         multiple
         className="hidden"
         onChange={(event) => {
-          const files = event.target.files;
+          const files = [...(event.target.files ?? [])];
           event.target.value = "";
           void uploadFiles(files);
         }}
@@ -1833,4 +1842,65 @@ async function sendRecording(
   });
   const finishBody = (await finished.json().catch(() => ({}))) as { error?: string };
   if (!finished.ok) throw new Error(finishBody.error || "Could not save the recording");
+}
+
+async function sendRecordingZip(
+  file: File,
+  parentId: string | null,
+  onProgress: (name: string, progress: number) => void,
+): Promise<number> {
+  onProgress(file.name, 0);
+  const listed = await listRecordingZip(blobZipSource(file));
+  if (listed.recordings.length === 0) {
+    throw new Error("That zip has no MP4 recordings");
+  }
+  const folders = new Map<string, string | null>([["", parentId]]);
+  let saved = 0;
+  for (const [index, recording] of listed.recordings.entries()) {
+    const label = `${file.name} · ${recording.path}`;
+    onProgress(label, Math.round((index / listed.recordings.length) * 100));
+    const destination = await ensureZipFolders(parentId, recording.folders, folders);
+    const extracted = await recording.extract();
+    const upload = new File([extracted], recording.fileName, { type: "video/mp4" });
+    await sendRecording(upload, destination, (progress) => {
+      const overall = ((index + progress / 100) / listed.recordings.length) * 100;
+      onProgress(label, Math.round(overall));
+    });
+    saved += 1;
+  }
+  if (listed.skipped > 0) {
+    toast.message(
+      listed.skipped === 1
+        ? "Skipped 1 file in the zip that is not an MP4"
+        : `Skipped ${listed.skipped} files in the zip that are not MP4s`,
+    );
+  }
+  return saved;
+}
+
+async function ensureZipFolders(
+  rootId: string | null,
+  parts: string[],
+  cache: Map<string, string | null>,
+): Promise<string | null> {
+  let parentId = rootId;
+  let key = "";
+  for (const part of parts) {
+    key = key ? `${key}/${part}` : part;
+    const cached = cache.get(key);
+    if (cached !== undefined) {
+      parentId = cached;
+      continue;
+    }
+    const res = await fetch("/api/class-recordings/nodes", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ parentId, name: part, ensure: true }),
+    });
+    const body = (await res.json().catch(() => ({}))) as { id?: string; error?: string };
+    if (!res.ok || !body.id) throw new Error(body.error || "Could not create the folder");
+    cache.set(key, body.id);
+    parentId = body.id;
+  }
+  return parentId;
 }
