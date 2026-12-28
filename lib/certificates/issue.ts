@@ -223,7 +223,7 @@ export async function issueCertificate(enrollmentId: string, issuedAt = new Date
   const supabase = await createClient();
   const { data: roster, error: rosterError } = await supabase
     .from("cert_batch_roster")
-    .select("result, issue_id, locked_certificate_no")
+    .select("result, issue_id, approval_status")
     .eq("enrollment_id", enrollmentId)
     .maybeSingle();
   if (rosterError || !roster) {
@@ -232,6 +232,9 @@ export async function issueCertificate(enrollmentId: string, issuedAt = new Date
   if (roster.issue_id) return { enrollmentId, ok: false, error: "Already issued" };
   if (roster.result !== "pass") {
     return { enrollmentId, ok: false, error: "Only students who passed get a certificate" };
+  }
+  if (roster.approval_status !== "approved") {
+    return { enrollmentId, ok: false, error: "An approver must approve this student first" };
   }
 
   const issueId = randomUUID();

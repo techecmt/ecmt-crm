@@ -17,12 +17,10 @@ import {
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import {
   LIST_TITLES,
   onBatchList,
   type BatchListKind,
-  type BatchListStudents,
   type Signatory,
 } from "@/lib/certificates/batch-list";
 import { singaporeDate } from "@/lib/certificates/template-data";
@@ -36,7 +34,6 @@ interface Signatories {
 
 interface ListInput extends Signatories {
   date: string;
-  students: BatchListStudents;
 }
 
 const storageKey = (collegeId: string) => `certificates:list-signatories:${collegeId}`;
@@ -69,12 +66,10 @@ export function BatchListDialog({
   rows: RosterRow[];
   onClose: () => void;
 }) {
-  const passed = rows.filter((r) => onBatchList(r, "passed")).length;
-  const all = rows.filter((r) => onBatchList(r, "all")).length;
+  const approved = rows.filter(onBatchList).length;
   const [draft, setDraft] = React.useState<ListInput>(() => ({
     ...savedSignatories(course.college_id),
     date: singaporeDate(new Date().toISOString()),
-    students: passed > 0 ? "passed" : "all",
   }));
   const [shown, setShown] = React.useState(draft);
   const stale = JSON.stringify(draft) !== JSON.stringify(shown);
@@ -138,31 +133,15 @@ export function BatchListDialog({
             <DialogTitle>{LIST_TITLES[kind]}</DialogTitle>
             <DialogDescription>
               {kind === "graduates"
-                ? "Students, dates and grades, for approval."
+                ? "Approved students, with dates and grades."
                 : "Students sign this when they collect their certificate."}
             </DialogDescription>
           </DialogHeader>
           <form id="batch-list" className="grid gap-4" onSubmit={update}>
-            <div className="grid gap-1.5">
-              <Label htmlFor="list-students">Students</Label>
-              <Select
-                value={draft.students}
-                onValueChange={(v) => setDraft({ ...draft, students: v as BatchListStudents })}
-              >
-                <SelectTrigger id="list-students">
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="passed" disabled={passed === 0}>
-                    Passed only ({passed})
-                  </SelectItem>
-                  <SelectItem value="all">Whole batch ({all})</SelectItem>
-                </SelectContent>
-              </Select>
-              <p className="text-xs text-muted-foreground">
-                Withdrawn students and revoked certificates are always left out.
-              </p>
-            </div>
+            <p className="text-sm text-muted-foreground">
+              {approved} approved {approved === 1 ? "student" : "students"}. Students who are not approved, and revoked
+              certificates, are left out.
+            </p>
             <div className="grid gap-1.5">
               <Label htmlFor="list-date">List date</Label>
               <Input

@@ -7,6 +7,7 @@ import {
   ChevronRight,
   ChevronsUpDown,
   CircleDashed,
+  Clock,
   FileCheck2,
   Layers,
   Plus,
@@ -52,7 +53,7 @@ export interface CollegeBatch {
   progress: ProgressCounts;
 }
 
-type Focus = "all" | "pending" | "ready" | "issued";
+type Focus = "all" | "pending" | "submitted" | "ready" | "issued";
 
 const ALL_COURSES = "__all__";
 
@@ -78,10 +79,11 @@ export function BatchesPanel({ collegeId, scope }: { collegeId: string; scope: C
   const open = all.find((b) => b.id === openId);
 
   const totals = React.useMemo(() => {
-    const t = { batches: all.length, students: 0, pending: 0, ready: 0, issued: 0 };
+    const t = { batches: all.length, students: 0, pending: 0, submitted: 0, ready: 0, issued: 0 };
     for (const b of all) {
       t.students += b.progress.students;
       t.pending += b.progress.pending;
+      t.submitted += b.progress.submitted;
       t.ready += b.progress.ready;
       t.issued += b.progress.issued;
     }
@@ -99,6 +101,7 @@ export function BatchesPanel({ collegeId, scope }: { collegeId: string; scope: C
     return all.filter((b) => {
       if (courseFilter !== ALL_COURSES && b.course.id !== courseFilter) return false;
       if (focus === "pending" && b.progress.pending === 0) return false;
+      if (focus === "submitted" && b.progress.submitted === 0) return false;
       if (focus === "ready" && b.progress.ready === 0) return false;
       if (focus === "issued" && b.progress.issued === 0) return false;
       if (!needle) return true;
@@ -123,13 +126,15 @@ export function BatchesPanel({ collegeId, scope }: { collegeId: string; scope: C
 
   return (
     <div className="flex flex-col gap-5">
-      <section aria-label="Overview" className="grid grid-cols-2 gap-3 md:grid-cols-5">
+      <section aria-label="Overview" className="grid grid-cols-2 gap-3 md:grid-cols-3 xl:grid-cols-6">
         <StatCard icon={Layers} label="Batches" value={totals.batches} loading={batches.isLoading}
           active={focus === "all"} onClick={() => setFocus("all")} />
         <StatCard icon={Users} label="Students" value={totals.students} loading={batches.isLoading}
           active={false} onClick={() => setFocus("all")} />
         <StatCard icon={CircleDashed} label="Awaiting grades" value={totals.pending} loading={batches.isLoading}
           active={focus === "pending"} onClick={() => setFocus(focus === "pending" ? "all" : "pending")} />
+        <StatCard icon={Clock} label="Waiting for approval" value={totals.submitted} loading={batches.isLoading}
+          active={focus === "submitted"} onClick={() => setFocus(focus === "submitted" ? "all" : "submitted")} />
         <StatCard icon={Sparkles} label="Ready to generate" value={totals.ready} loading={batches.isLoading}
           tone="emerald" active={focus === "ready"} onClick={() => setFocus(focus === "ready" ? "all" : "ready")} />
         <StatCard icon={FileCheck2} label="Issued" value={totals.issued} loading={batches.isLoading}

@@ -35,6 +35,8 @@ export interface Batch {
   student_count: number;
 }
 
+export type ApprovalStatus = "draft" | "submitted" | "approved" | "returned";
+
 export interface RosterRow {
   enrollment_id: string;
   enrollment_status: "active" | "completed" | "withdrawn";
@@ -51,6 +53,21 @@ export interface RosterRow {
   issued_certificate_no: string | null;
   issue_status: "issued" | "revoked" | null;
   issued_at: string | null;
+  approval_status: ApprovalStatus;
+  submitted_at: string | null;
+  submitted_by_name: string | null;
+  reviewed_at: string | null;
+  reviewed_by_name: string | null;
+  review_note: string | null;
+}
+
+/** A batch with students waiting for approval or sent back. */
+export interface ApprovalQueueItem {
+  intakeId: string;
+  collegeId: string;
+  batch: string;
+  submitted: number;
+  returned: number;
 }
 
 export interface IssuedFile {

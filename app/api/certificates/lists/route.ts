@@ -20,14 +20,13 @@ export async function POST(request: NextRequest) {
   const profile = await getCurrentProfile();
   if (!profile) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
   if (!hasModuleAccess(profile, "certificates")) return NextResponse.json({ error: "Forbidden" }, { status: 403 });
-  const body = await readJson<Record<"intakeId" | "kind" | "students" | "date" | "preparedBy" | "approvedBy", unknown>>(
+  const body = await readJson<Record<"intakeId" | "kind" | "date" | "preparedBy" | "approvedBy", unknown>>(
     request,
   );
   try {
     const pdf = await batchListPdf({
       intakeId: requiredString(body.intakeId, "Choose a batch"),
       kind: body.kind === "collection" ? "collection" : "graduates",
-      students: body.students === "all" ? "all" : "passed",
       date: singaporeDate(issuedAtFor(typeof body.date === "string" ? body.date : null)),
       preparedBy: signatory(body.preparedBy),
       approvedBy: signatory(body.approvedBy),

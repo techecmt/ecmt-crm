@@ -37,11 +37,11 @@ test("collection list leaves the grades out but keeps the subject key", () => {
   assert.match(html, /<dt>T01<\/dt>/);
 });
 
-test("withdrawn students and revoked certificates are never listed", () => {
-  const row = { enrollment_status: "active", result: "pending", issue_status: null };
-  assert.equal(onBatchList(row, "all"), true);
-  assert.equal(onBatchList(row, "passed"), false);
-  assert.equal(onBatchList({ ...row, result: "pass" }, "passed"), true);
-  assert.equal(onBatchList({ ...row, enrollment_status: "withdrawn" }, "all"), false);
-  assert.equal(onBatchList({ ...row, result: "pass", issue_status: "revoked" }, "passed"), false);
+test("only approved students without a revoked certificate are listed", () => {
+  assert.equal(onBatchList({ approval_status: "approved", issue_status: null }), true);
+  assert.equal(onBatchList({ approval_status: "approved", issue_status: "issued" }), true);
+  assert.equal(onBatchList({ approval_status: "approved", issue_status: "revoked" }), false);
+  for (const approval_status of ["draft", "submitted", "returned"]) {
+    assert.equal(onBatchList({ approval_status, issue_status: null }), false);
+  }
 });

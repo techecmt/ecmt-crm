@@ -31,7 +31,7 @@ export function AccessPanel({ colleges }: { colleges: College[] }) {
   const key = ["certificates", "access"];
   const access = useQuery({ queryKey: key, queryFn: () => api<AccessData>("/api/certificates/access") });
   const [search, setSearch] = React.useState("");
-  const [roleKey, setRoleKey] = React.useState("cert_academic_manager");
+  const [roleKey, setRoleKey] = React.useState("cert_uploader");
   const [collegeId, setCollegeId] = React.useState(ALL);
 
   const grant = useMutation({
@@ -68,8 +68,9 @@ export function AccessPanel({ colleges }: { colleges: College[] }) {
   return (
     <div className="flex flex-col gap-4">
       <p className="max-w-2xl text-sm text-muted-foreground">
-        Staff also need the Certificates module (Users page). The role decides what they can do here: an Academic
-        manager creates batches, adds students, enters grades and generates certificates.
+        Staff also need the Certificates module (Users page). The role decides what they can do here: an Uploader
+        creates batches, adds students, enters grades and submits them. An Approver approves students and generates
+        their certificates.
       </p>
       <div className="flex flex-wrap items-center gap-2">
         <Input className="w-64" placeholder="Search staff" value={search} onChange={(e) => setSearch(e.target.value)} />

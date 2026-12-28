@@ -4,7 +4,6 @@ import {
   onBatchList,
   renderBatchListHtml,
   type BatchListKind,
-  type BatchListStudents,
   type Signatory,
 } from "@/lib/certificates/batch-list";
 import { collegeLogo } from "@/lib/certificates/logos";
@@ -16,7 +15,6 @@ import { createClient } from "@/lib/supabase/server";
 export interface BatchListInput {
   intakeId: string;
   kind: BatchListKind;
-  students: BatchListStudents;
   /** yyyy-mm-dd */
   date: string;
   preparedBy: Signatory;
@@ -40,8 +38,8 @@ export async function batchListPdf(input: BatchListInput): Promise<Uint8Array> {
     getRoster(input.intakeId),
     course.is_graded ? getBatchGradeGrid(input.intakeId) : null,
   ]);
-  const rows = roster.filter((r) => onBatchList(r, input.students));
-  if (rows.length === 0) throw new Error("No students to put on this list");
+  const rows = roster.filter(onBatchList);
+  if (rows.length === 0) throw new Error("No students are approved yet");
 
   const { data: ids, error: idError } = await supabase
     .from("cert_students")

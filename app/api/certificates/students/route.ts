@@ -1,7 +1,7 @@
 import { NextRequest } from "next/server";
 
 import { certRoute, readJson, requiredString } from "@/lib/certificates/api";
-import { addStudentsToBatch, setEnrollmentStatus, type IdType, type NewStudentInput } from "@/lib/certificates/store";
+import { addStudentsToBatch, renameStudent, setEnrollmentStatus, type IdType, type NewStudentInput } from "@/lib/certificates/store";
 
 export const dynamic = "force-dynamic";
 
@@ -30,8 +30,12 @@ export async function POST(request: NextRequest) {
 }
 
 export async function PATCH(request: NextRequest) {
-  const body = await readJson<{ enrollmentId: string; status: string }>(request);
+  const body = await readJson<{ enrollmentId: string; status: string; name: string }>(request);
   return certRoute(async () => {
+    if (typeof body.name === "string") {
+      await renameStudent(requiredString(body.enrollmentId, "Choose a student"), body.name);
+      return { ok: true };
+    }
     const status = body.status;
     if (status !== "active" && status !== "completed" && status !== "withdrawn") throw new Error("Unknown status");
     await setEnrollmentStatus(requiredString(body.enrollmentId, "Choose a student"), status);

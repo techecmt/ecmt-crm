@@ -41,6 +41,14 @@ export interface CertBatch {
   created_at: string;
 }
 
+export type ApprovalStatus = "draft" | "submitted" | "approved" | "returned";
+export type ApprovalAction = "submit" | "approve" | "return";
+
+/** Submitted and approved students cannot be edited; the database enforces this too. */
+function isLocked(status: ApprovalStatus): boolean {
+  return status === "submitted" || status === "approved";
+}
+
 export interface RosterRow {
   enrollment_id: string;
   intake_id: string;
@@ -59,6 +67,12 @@ export interface RosterRow {
   issued_certificate_no: string | null;
   issue_status: "issued" | "revoked" | null;
   issued_at: string | null;
+  approval_status: ApprovalStatus;
+  submitted_at: string | null;
+  submitted_by_name: string | null;
+  reviewed_at: string | null;
+  reviewed_by_name: string | null;
+  review_note: string | null;
 }
 
 export interface NewStudentInput {
@@ -323,6 +337,81 @@ export async function setEnrollmentStatus(
   if (error) fail(error, "Could not update the student");
 }
 
+/** Corrects a student's name. It is printed on every certificate they get. */
+export async function renameStudent(enrollmentId: string, name: string): Promise<void> {
+  const fullName = name.replace(/\s+/g, " ").trim();
+  if (!fullName) throw new Error("Enter the student's name");
+  if (fullName.length > 120) throw new Error("The name is too long");
+  const { row, locked } = await loadEnrollmentContext(enrollmentId);
+  if (locked) throw new Error("This student is locked. An approver can send them back to fix the name");
+  const supabase = await createClient();
+  const { data, error } = await supabase
+    .from("cert_students")
+    .update({ full_name: fullName, name_on_certificate: null })
+    .eq("id", row.student_id)
+    .select("id, college_id")
+    .maybeSingle();
+  if (error || !data) fail(error, "You cannot change this student");
+  await audit("student.renamed", data.college_id as string, "cert_student", data.id as string, {
+    old_name: row.cert_students.full_name,
+    new_name: fullName,
+  });
+}
+
+// ---------------------------------------------------------------- approval
+
+/** Submit, approve or send back. The database checks who may, and changes all of them or none. */
+export async function setApproval(
+  enrollmentIds: string[],
+  action: ApprovalAction,
+  note: string | null,
+): Promise<{ changed: number }> {
+  const supabase = await createClient();
+  const { data, error } = await supabase.rpc("cert_set_approval", {
+    p_enrollment_ids: enrollmentIds,
+    p_action: action,
+    p_note: note,
+  });
+  if (error) fail(error, "Could not change the approval");
+  return { changed: data as number };
+}
+
+export interface ApprovalQueueItem {
+  intakeId: string;
+  collegeId: string;
+  batch: string;
+  submitted: number;
+  returned: number;
+}
+
+/** Batches, in every college the user can see, with students waiting for approval or sent back. */
+export async function approvalQueue(): Promise<ApprovalQueueItem[]> {
+  const supabase = await createClient();
+  const { data, error } = await supabase
+    .from("cert_enrollments")
+    .select("approval_status, intake_id, cert_intakes!inner(code, cert_courses!inner(code, college_id))")
+    .in("approval_status", ["submitted", "returned"]);
+  if (error) fail(error, "Could not load the approvals");
+  const items = new Map<string, ApprovalQueueItem>();
+  for (const row of (data ?? []) as unknown as {
+    approval_status: "submitted" | "returned";
+    intake_id: string;
+    cert_intakes: { code: string; cert_courses: { code: string; college_id: string } };
+  }[]) {
+    const course = row.cert_intakes.cert_courses;
+    const item = items.get(row.intake_id) ?? {
+      intakeId: row.intake_id,
+      collegeId: course.college_id,
+      batch: `${course.code}-${row.cert_intakes.code}`,
+      submitted: 0,
+      returned: 0,
+    };
+    item[row.approval_status] += 1;
+    items.set(row.intake_id, item);
+  }
+  return [...items.values()].sort((a, b) => a.batch.localeCompare(b.batch));
+}
+
 // ---------------------------------------------------------------- grades
 
 export interface GradeSheet {
@@ -362,7 +451,7 @@ async function loadEnrollmentContext(enrollmentId: string) {
   const { data, error } = await supabase
     .from("cert_enrollments")
     .select(
-      "id, certificate_no, student_id, cert_students(full_name), cert_intakes(course_id, cert_courses(id, college_id, is_graded, grade_scale_id))",
+      "id, certificate_no, student_id, approval_status, cert_students(full_name), cert_intakes(course_id, cert_courses(id, college_id, is_graded, grade_scale_id))",
     )
     .eq("id", enrollmentId)
     .maybeSingle();
@@ -370,6 +459,8 @@ async function loadEnrollmentContext(enrollmentId: string) {
   const row = data as unknown as {
     id: string;
     certificate_no: string | null;
+    student_id: string;
+    approval_status: ApprovalStatus;
     cert_students: { full_name: string };
     cert_intakes: {
       course_id: string;
@@ -381,11 +472,16 @@ async function loadEnrollmentContext(enrollmentId: string) {
     .select("id")
     .eq("enrollment_id", enrollmentId)
     .maybeSingle();
-  return { row, course: row.cert_intakes.cert_courses, issued: Boolean(issue) };
+  return {
+    row,
+    course: row.cert_intakes.cert_courses,
+    issued: Boolean(issue),
+    locked: Boolean(issue) || isLocked(row.approval_status),
+  };
 }
 
 export async function getGradeSheet(enrollmentId: string): Promise<GradeSheet> {
-  const { row, course, issued } = await loadEnrollmentContext(enrollmentId);
+  const { row, course, locked } = await loadEnrollmentContext(enrollmentId);
   const supabase = await createClient();
   const [{ data: subjects, error: subjectError }, { data: grades, error: gradeError }, scale] = await Promise.all([
     supabase
@@ -413,14 +509,14 @@ export async function getGradeSheet(enrollmentId: string): Promise<GradeSheet> {
       name: s.name as string,
       grade: bySubject.get(s.id as string) ?? null,
     })),
-    locked: issued,
+    locked,
   };
 }
 
 /** Saves grades for one student. A null grade clears that subject. */
 export async function saveGrades(enrollmentId: string, grades: Record<string, string | null>): Promise<void> {
   const sheet = await getGradeSheet(enrollmentId);
-  if (sheet.locked) throw new Error("Grades cannot change after the certificate is issued");
+  if (sheet.locked) throw new Error("Grades are locked once a student is submitted for approval");
   const allowed = new Set(sheet.grades.map((g) => g.toUpperCase()));
   const subjectIds = new Set(sheet.subjects.map((s) => s.id));
 
@@ -460,7 +556,13 @@ export interface BatchProgress {
   failed: number;
   withdrawn: number;
   issued: number;
-  /** Passed, with a locked number, not yet issued. */
+  /** Passed, not submitted yet. */
+  toSubmit: number;
+  /** Waiting for an approver. */
+  submitted: number;
+  /** Sent back by an approver. */
+  returned: number;
+  /** Approved, not yet issued. */
   ready: number;
 }
 
@@ -470,7 +572,7 @@ export interface CollegeBatch extends CertBatch {
 }
 
 function emptyProgress(): BatchProgress {
-  return { students: 0, pending: 0, passed: 0, failed: 0, withdrawn: 0, issued: 0, ready: 0 };
+  return { students: 0, pending: 0, passed: 0, failed: 0, withdrawn: 0, issued: 0, toSubmit: 0, submitted: 0, returned: 0, ready: 0 };
 }
 
 /** Every batch of a college with how far each one has got. */
@@ -486,7 +588,7 @@ export async function listCollegeBatches(collegeId: string): Promise<CollegeBatc
       .order("start_date", { ascending: false, nullsFirst: false }),
     supabase
       .from("cert_batch_roster")
-      .select("intake_id, result, issue_id, locked_certificate_no")
+      .select("intake_id, result, issue_id, approval_status")
       .eq("college_id", collegeId),
   ]);
   if (intakeError) fail(intakeError, "Could not load batches");
@@ -497,10 +599,13 @@ export async function listCollegeBatches(collegeId: string): Promise<CollegeBatc
     const p = progress.get(row.intake_id as string) ?? emptyProgress();
     p.students += 1;
     if (row.issue_id) p.issued += 1;
+    else if (row.approval_status === "approved") p.ready += 1;
+    else if (row.approval_status === "submitted") p.submitted += 1;
+    else if (row.approval_status === "returned") p.returned += 1;
+    else if (row.result === "pass") p.toSubmit += 1;
     switch (row.result) {
       case "pass":
         p.passed += 1;
-        if (!row.issue_id && row.locked_certificate_no) p.ready += 1;
         break;
       case "fail":
         p.failed += 1;
@@ -596,7 +701,7 @@ export async function getBatchGradeGrid(intakeId: string): Promise<GradeGrid> {
       fullName: r.full_name,
       certificateNo: r.locked_certificate_no,
       status: r.enrollment_status,
-      locked: Boolean(r.issue_id),
+      locked: Boolean(r.issue_id) || isLocked(r.approval_status),
       grades: byEnrollment.get(r.enrollment_id) ?? {},
     })),
   };

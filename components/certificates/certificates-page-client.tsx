@@ -3,12 +3,13 @@
 import * as React from "react";
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
 import { useQuery } from "@tanstack/react-query";
-import { Building2 } from "lucide-react";
+import { Building2, ChevronRight, Clock, Undo2 } from "lucide-react";
 
 import { AccessPanel } from "@/components/certificates/access-panel";
 import { BatchesPanel } from "@/components/certificates/batches-panel";
-import { api, can, type CertScope, type College } from "@/components/certificates/client";
+import { api, can, type ApprovalQueueItem, type CertScope, type College } from "@/components/certificates/client";
 import { TemplatesPanel } from "@/components/certificates/templates-panel";
+import { Button } from "@/components/ui/button";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
@@ -62,8 +63,8 @@ export function CertificatesPageClient() {
         <div className="min-w-0">
           <h1 className="text-2xl font-semibold tracking-tight">Certificates</h1>
           <p className="mt-1 max-w-2xl text-sm text-muted-foreground">
-            Create batches, add students and enter grades. Certificate numbers lock when a student is added; the
-            certificate and mark sheet are generated only for students who passed.
+            Add students and enter their results, then submit them for approval. Certificates and lists are made only
+            for approved students. Certificate numbers lock when a student is added.
           </p>
         </div>
         {colleges.length > 1 ? (
@@ -103,11 +104,17 @@ export function CertificatesPageClient() {
       ) : !hasAccess ? (
         <Notice>
           You have the Certificates module but no certificate role yet. Ask a certificate admin to give you the
-          Academic manager role under Certificates → Access.
+          Uploader or Approver role under Certificates → Access.
         </Notice>
       ) : !collegeId ? (
         <Notice>No college has certificate courses yet.</Notice>
       ) : (
+        <>
+        <ApprovalQueue
+          scope={scope!}
+          openBatchId={params.get("batch")}
+          onOpen={(item) => set({ college: item.collegeId, tab: null, batch: item.intakeId })}
+        />
         <Tabs value={tab} onValueChange={(value) => set({ tab: value === "batches" ? null : value, batch: null })}>
           <TabsList>
             <TabsTrigger value="batches">Batches</TabsTrigger>
@@ -126,8 +133,76 @@ export function CertificatesPageClient() {
             </TabsContent>
           ) : null}
         </Tabs>
+        </>
       )}
     </div>
+  );
+}
+
+/**
+ * What is waiting for this person, in every college they can see: students to
+ * approve for approvers, students sent back for everyone who enters data.
+ */
+function ApprovalQueue({
+  scope,
+  openBatchId,
+  onOpen,
+}: {
+  scope: CertScope;
+  openBatchId: string | null;
+  onOpen: (item: ApprovalQueueItem) => void;
+}) {
+  const { data } = useQuery({
+    queryKey: ["certificates", "approvals"],
+    queryFn: () => api<{ queue: ApprovalQueueItem[] }>("/api/certificates/approvals"),
+    refetchInterval: 60_000,
+  });
+  const queue = (data?.queue ?? []).filter((item) => item.intakeId !== openBatchId);
+  const groups = [
+    {
+      key: "submitted" as const,
+      title: "Waiting for your approval",
+      icon: Clock,
+      show: can(scope, "issue.approve"),
+    },
+    {
+      key: "returned" as const,
+      title: "Sent back to be fixed",
+      icon: Undo2,
+      show: can(scope, "students.write"),
+    },
+  ].map((g) => ({ ...g, items: g.show ? queue.filter((item) => item[g.key] > 0) : [] }));
+
+  return groups.map(({ key, title, icon: Icon, items }) =>
+    items.length === 0 ? null : (
+      <section
+        key={key}
+        aria-label={title}
+        className="flex flex-col gap-2 rounded-lg border border-amber-200 bg-amber-50 p-3 text-amber-900 dark:border-amber-900 dark:bg-amber-950 dark:text-amber-200 sm:flex-row sm:items-center sm:gap-4"
+      >
+        <h2 className="flex shrink-0 items-center gap-2 text-sm font-semibold">
+          <Icon className="h-4 w-4" aria-hidden />
+          {title}
+        </h2>
+        <div className="flex min-w-0 flex-wrap gap-2">
+          {items.map((item) => (
+            <Button
+              key={item.intakeId}
+              size="sm"
+              variant="outline"
+              className="bg-background text-foreground"
+              onClick={() => onOpen(item)}
+            >
+              <span className="font-mono">{item.batch}</span>
+              <span className="text-muted-foreground">
+                {item[key]} {item[key] === 1 ? "student" : "students"}
+              </span>
+              <ChevronRight className="h-4 w-4" aria-hidden />
+            </Button>
+          ))}
+        </div>
+      </section>
+    ),
   );
 }
 

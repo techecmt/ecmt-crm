@@ -1,8 +1,8 @@
 "use client";
 
-import { Ban, CircleCheck, CircleDashed, CircleX, FileCheck2 } from "lucide-react";
+import { Ban, CircleCheck, CircleDashed, CircleX, Clock, FileCheck2, ShieldCheck, Undo2 } from "lucide-react";
 
-import type { EnrollmentResult } from "@/components/certificates/client";
+import type { ApprovalStatus, EnrollmentResult } from "@/components/certificates/client";
 import { cn } from "@/lib/utils";
 
 /** Result badges pair an icon and a word with the colour, never colour alone. */
@@ -62,6 +62,40 @@ export function IssuedBadge({ revoked = false }: { revoked?: boolean }) {
   );
 }
 
+const APPROVAL = {
+  submitted: {
+    label: "Waiting for approval",
+    icon: Clock,
+    className: "border-amber-200 bg-amber-50 text-amber-900 dark:border-amber-900 dark:bg-amber-950 dark:text-amber-200",
+  },
+  approved: {
+    label: "Approved",
+    icon: ShieldCheck,
+    className: "border-emerald-200 bg-emerald-50 text-emerald-800 dark:border-emerald-900 dark:bg-emerald-950 dark:text-emerald-300",
+  },
+  returned: {
+    label: "Sent back",
+    icon: Undo2,
+    className: "border-red-200 bg-red-50 text-red-800 dark:border-red-900 dark:bg-red-950 dark:text-red-300",
+  },
+} satisfies Record<Exclude<ApprovalStatus, "draft">, { label: string; icon: typeof Clock; className: string }>;
+
+export function ApprovalBadge({ status }: { status: Exclude<ApprovalStatus, "draft"> }) {
+  const a = APPROVAL[status];
+  const Icon = a.icon;
+  return (
+    <span
+      className={cn(
+        "inline-flex items-center gap-1 whitespace-nowrap rounded-full border px-2 py-0.5 text-xs font-medium",
+        a.className,
+      )}
+    >
+      <Icon className="h-3.5 w-3.5" aria-hidden />
+      {a.label}
+    </span>
+  );
+}
+
 export interface ProgressCounts {
   students: number;
   pending: number;
@@ -69,6 +103,9 @@ export interface ProgressCounts {
   failed: number;
   withdrawn: number;
   issued: number;
+  toSubmit: number;
+  submitted: number;
+  returned: number;
   ready: number;
 }
 
@@ -101,7 +138,10 @@ export function progressSummary(p: ProgressCounts): string {
   if (p.students === 0) return "No students yet";
   const parts: string[] = [];
   if (p.issued) parts.push(`${p.issued} issued`);
-  if (p.ready) parts.push(`${p.ready} ready`);
+  if (p.ready) parts.push(`${p.ready} ready to generate`);
+  if (p.submitted) parts.push(`${p.submitted} waiting for approval`);
+  if (p.returned) parts.push(`${p.returned} sent back`);
+  if (p.toSubmit) parts.push(`${p.toSubmit} to submit`);
   if (p.pending) parts.push(`${p.pending} awaiting grades`);
   if (p.failed) parts.push(`${p.failed} failed`);
   return parts.join(" · ") || `${p.students} students`;

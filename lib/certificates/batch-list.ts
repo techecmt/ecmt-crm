@@ -9,7 +9,6 @@
 import { formatCertificateDate } from "./template-data.ts";
 
 export type BatchListKind = "graduates" | "collection";
-export type BatchListStudents = "passed" | "all";
 
 export const LIST_TITLES: Record<BatchListKind, string> = {
   graduates: "Graduates List",
@@ -47,13 +46,9 @@ export interface BatchListData {
   approvedBy: Signatory;
 }
 
-/** Who goes on a list. Withdrawn students and revoked certificates never do. */
-export function onBatchList(
-  row: { enrollment_status: string; result: string | null; issue_status: string | null },
-  students: BatchListStudents,
-): boolean {
-  if (row.enrollment_status === "withdrawn" || row.issue_status === "revoked") return false;
-  return students === "all" || row.result === "pass";
+/** Who goes on a list: approved students, except those whose certificate was revoked. */
+export function onBatchList(row: { approval_status: string; issue_status: string | null }): boolean {
+  return row.approval_status === "approved" && row.issue_status !== "revoked";
 }
 
 /** Empty rows after the last student, as on the original sheets. */

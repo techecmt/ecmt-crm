@@ -18,11 +18,15 @@ import {
   Pencil,
   RefreshCw,
   Search,
+  Send,
+  ShieldCheck,
+  Undo2,
   UserPlus,
   Users,
 } from "lucide-react";
 import { toast } from "sonner";
 
+import { RenameDialog, SendBackDialog } from "@/components/certificates/approval-dialogs";
 import { AddStudentsDialog } from "@/components/certificates/add-students-dialog";
 import { EmptyState } from "@/components/certificates/batches-panel";
 import {
@@ -47,7 +51,7 @@ import {
 } from "@/components/certificates/client";
 import { GradeGridDialog } from "@/components/certificates/grade-grid";
 import { GradeSheetPanel } from "@/components/certificates/grade-sheet";
-import { IssuedBadge, ResultBadge } from "@/components/certificates/status";
+import { ApprovalBadge, IssuedBadge, ResultBadge } from "@/components/certificates/status";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import {
@@ -60,7 +64,7 @@ import {
 import { Input } from "@/components/ui/input";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
-import { LIST_TITLES, type BatchListKind } from "@/lib/certificates/batch-list";
+import { LIST_TITLES, onBatchList, type BatchListKind } from "@/lib/certificates/batch-list";
 import { singaporeDate } from "@/lib/certificates/template-data";
 import { cn } from "@/lib/utils";
 
@@ -77,7 +81,19 @@ function numberFormat(pattern: string, courseCode: string, batch: Batch): string
     .replace("{SEQ}", "1");
 }
 
-type Filter = "all" | "pending" | "ready" | "issued" | "fail";
+type Filter = "all" | "pending" | "toSubmit" | "submitted" | "ready" | "issued" | "fail";
+
+/** Passed, and not with an approver yet (or sent back by one). */
+const canSubmit = (r: RosterRow) =>
+  r.result === "pass" && !r.issue_id && (r.approval_status === "draft" || r.approval_status === "returned");
+const isSubmitted = (r: RosterRow) => !r.issue_id && r.approval_status === "submitted";
+/** Approved, with a locked number, and not issued yet. */
+const isReady = (r: RosterRow) =>
+  r.approval_status === "approved" && r.result === "pass" && !r.issue_id && Boolean(r.locked_certificate_no);
+const isLocked = (r: RosterRow) =>
+  Boolean(r.issue_id) || r.approval_status === "submitted" || r.approval_status === "approved";
+
+const students = (n: number) => `${n} student${n === 1 ? "" : "s"}`;
 
 export function RosterPanel({
   course,
@@ -104,6 +120,8 @@ export function RosterPanel({
   const [listKind, setListKind] = React.useState<BatchListKind | null>(null);
   const [previewId, setPreviewId] = React.useState<string | null>(null);
   const [regenerateId, setRegenerateId] = React.useState<string | null>(null);
+  const [sendBackIds, setSendBackIds] = React.useState<string[] | null>(null);
+  const [renameId, setRenameId] = React.useState<string | null>(null);
   const rosterKey = ["certificates", "roster", batch.id];
 
   const roster = useQuery({
@@ -112,6 +130,7 @@ export function RosterPanel({
   });
   const refresh = () => {
     void queryClient.invalidateQueries({ queryKey: rosterKey });
+    void queryClient.invalidateQueries({ queryKey: ["certificates", "approvals"] });
     onChanged();
   };
 
@@ -134,6 +153,34 @@ export function RosterPanel({
     onError: (error: Error) => toast.error(error.message),
   });
 
+  const approval = useMutation({
+    mutationFn: (input: { enrollmentIds: string[]; action: "submit" | "approve" | "return"; note?: string }) =>
+      api<{ changed: number }>("/api/certificates/approvals", { method: "POST", body: JSON.stringify(input) }),
+    onSuccess: ({ changed }, { action }) => {
+      const done = { submit: "submitted for approval", approve: "approved", return: "sent back" }[action];
+      toast.success(`${students(changed)} ${done}`);
+      setSelected(new Set());
+      setSendBackIds(null);
+      refresh();
+    },
+    // Someone else may have changed these students: show where they are now.
+    onError: (error: Error) => {
+      toast.error(error.message, { duration: 10_000 });
+      refresh();
+    },
+  });
+
+  const rename = useMutation({
+    mutationFn: (input: { enrollmentId: string; name: string }) =>
+      api("/api/certificates/students", { method: "PATCH", body: JSON.stringify(input) }),
+    onSuccess: () => {
+      toast.success("Name saved");
+      setRenameId(null);
+      refresh();
+    },
+    onError: (error: Error) => toast.error(error.message),
+  });
+
   const setStatus = useMutation({
     mutationFn: (input: { enrollmentId: string; status: string }) =>
       api("/api/certificates/students", { method: "PATCH", body: JSON.stringify(input) }),
@@ -142,12 +189,15 @@ export function RosterPanel({
   });
 
   const rows = React.useMemo(() => roster.data?.roster ?? [], [roster.data]);
-  const isReady = (r: RosterRow) => r.result === "pass" && !r.issue_id && Boolean(r.locked_certificate_no);
   const counts = React.useMemo(
     () => ({
       all: rows.length,
       pending: rows.filter((r) => r.result === "pending").length,
+      toSubmit: rows.filter(canSubmit).length,
+      submitted: rows.filter(isSubmitted).length,
       ready: rows.filter(isReady).length,
+      approved: rows.filter((r) => r.approval_status === "approved").length,
+      listed: rows.filter(onBatchList).length,
       issued: rows.filter((r) => r.issue_id).length,
       fail: rows.filter((r) => r.result === "fail").length,
       passed: rows.filter((r) => r.result === "pass").length,
@@ -161,6 +211,8 @@ export function RosterPanel({
     const needle = search.trim().toLowerCase();
     return rows.filter((r) => {
       if (filter === "pending" && r.result !== "pending") return false;
+      if (filter === "toSubmit" && !canSubmit(r)) return false;
+      if (filter === "submitted" && !isSubmitted(r)) return false;
       if (filter === "ready" && !isReady(r)) return false;
       if (filter === "issued" && !r.issue_id) return false;
       if (filter === "fail" && r.result !== "fail") return false;
@@ -172,12 +224,22 @@ export function RosterPanel({
   const canIssue = can(scope, "issue.create");
   const canWrite = can(scope, "students.write");
   const canGrade = can(scope, "grades.write");
-  const selectable = visible.filter(isReady);
-  const selectedReady = rows.filter((r) => selected.has(r.enrollment_id) && isReady(r));
-  const allSelected = selectable.length > 0 && selectable.every((r) => selected.has(r.enrollment_id));
-  const someSelected = selectable.some((r) => selected.has(r.enrollment_id));
-  const generateIds = selectedReady.length ? selectedReady.map((r) => r.enrollment_id) : rows.filter(isReady).map((r) => r.enrollment_id);
+  const canApprove = can(scope, "issue.approve");
+  const busy = approval.isPending || issue.isPending;
+  const isSelectable = (r: RosterRow) =>
+    (canWrite && canSubmit(r)) || (canApprove && isSubmitted(r)) || (canIssue && isReady(r));
+  const showSelect = canWrite || canApprove || canIssue;
+  const selectable = visible.filter(isSelectable);
+  // Only rows on screen count, so a filter never hides part of what an action changes.
+  const picked = selectable.filter((r) => selected.has(r.enrollment_id));
+  const allSelected = selectable.length > 0 && picked.length === selectable.length;
+  const ids = (list: RosterRow[]) => list.map((r) => r.enrollment_id);
+  const pickedToSubmit = canWrite ? picked.filter(canSubmit) : [];
+  const pickedToApprove = canApprove ? picked.filter(isSubmitted) : [];
+  const pickedToGenerate = canIssue ? picked.filter(isReady) : [];
 
+  const sendBackRows = rows.filter((r) => sendBackIds?.includes(r.enrollment_id));
+  const renameRow = rows.find((r) => r.enrollment_id === renameId);
   const generateRows = rows.filter((r) => generateFor?.includes(r.enrollment_id));
   const issuedRow = (id: string | null) =>
     rows.find((r): r is IssuedRow => Boolean(id && r.issue_id) && r.enrollment_id === id);
@@ -241,7 +303,7 @@ export function RosterPanel({
                 {canGrade ? "Enter grades" : "View grades"}
               </Button>
             ) : null}
-            {rows.length > 0 ? (
+            {counts.listed > 0 ? (
               <DropdownMenu>
                 <DropdownMenuTrigger asChild>
                   <Button variant="outline">
@@ -259,18 +321,20 @@ export function RosterPanel({
                 </DropdownMenuContent>
               </DropdownMenu>
             ) : null}
-            {canIssue ? (
-              <Button disabled={generateIds.length === 0 || issue.isPending} onClick={() => setGenerateFor(generateIds)}>
-                <FileCheck2 className="mr-2 h-4 w-4" />
-                {issue.isPending
-                  ? "Generating…"
-                  : selectedReady.length
-                    ? `Generate ${selectedReady.length} selected`
-                    : counts.ready
-                      ? `Generate for ${counts.ready} passed`
-                      : counts.issued
-                        ? "No one left to generate"
-                        : "Generate"}
+            {canWrite && counts.toSubmit > 0 ? (
+              <Button
+                variant={canIssue && counts.ready > 0 ? "outline" : "default"}
+                disabled={busy}
+                onClick={() => approval.mutate({ enrollmentIds: ids(rows.filter(canSubmit)), action: "submit" })}
+              >
+                <Send className="h-4 w-4" aria-hidden />
+                Submit {counts.toSubmit} for approval
+              </Button>
+            ) : null}
+            {canIssue && counts.ready > 0 ? (
+              <Button disabled={busy} onClick={() => setGenerateFor(ids(rows.filter(isReady)))}>
+                <FileCheck2 className="h-4 w-4" aria-hidden />
+                {issue.isPending ? "Generating…" : `Generate for ${counts.ready} approved`}
               </Button>
             ) : null}
           </div>
@@ -297,9 +361,13 @@ export function RosterPanel({
                 done: rows.length > 0 && counts.pending === 0,
               },
           {
-            label: "Results",
-            detail: rows.length ? `${counts.passed} passed · ${counts.fail} failed` : "—",
-            done: rows.length > 0 && counts.pending === 0,
+            label: "Approval",
+            detail: counts.submitted
+              ? `${counts.submitted} waiting · ${counts.approved} approved`
+              : counts.passed
+                ? `${counts.approved} of ${counts.passed} passed approved`
+                : "—",
+            done: counts.passed > 0 && counts.approved >= counts.passed,
           },
           {
             label: "Certificates",
@@ -315,7 +383,9 @@ export function RosterPanel({
             [
               ["all", "All", counts.all],
               ["pending", course.is_graded ? "Awaiting grades" : "Not marked", counts.pending],
-              ["ready", "Ready", counts.ready],
+              ["toSubmit", "To submit", counts.toSubmit],
+              ["submitted", "Waiting", counts.submitted],
+              ["ready", "Approved", counts.ready],
               ["issued", "Issued", counts.issued],
               ["fail", "Failed", counts.fail],
             ] as const
@@ -347,6 +417,53 @@ export function RosterPanel({
         </div>
       </div>
 
+      {picked.length > 0 ? (
+        <div
+          role="region"
+          aria-label="Selected students"
+          className="flex flex-wrap items-center gap-2 rounded-lg border bg-muted/40 p-2 pl-3"
+        >
+          <p className="mr-auto text-sm font-medium" aria-live="polite">
+            {students(picked.length)} selected
+          </p>
+          <Button size="sm" variant="ghost" onClick={() => setSelected(new Set())}>
+            Clear
+          </Button>
+          {pickedToSubmit.length > 0 ? (
+            <Button
+              size="sm"
+              disabled={busy}
+              onClick={() => approval.mutate({ enrollmentIds: ids(pickedToSubmit), action: "submit" })}
+            >
+              <Send className="h-4 w-4" aria-hidden />
+              Submit {pickedToSubmit.length}
+            </Button>
+          ) : null}
+          {pickedToApprove.length > 0 ? (
+            <>
+              <Button size="sm" variant="outline" disabled={busy} onClick={() => setSendBackIds(ids(pickedToApprove))}>
+                <Undo2 className="h-4 w-4" aria-hidden />
+                Send back {pickedToApprove.length}
+              </Button>
+              <Button
+                size="sm"
+                disabled={busy}
+                onClick={() => approval.mutate({ enrollmentIds: ids(pickedToApprove), action: "approve" })}
+              >
+                <ShieldCheck className="h-4 w-4" aria-hidden />
+                Approve {pickedToApprove.length}
+              </Button>
+            </>
+          ) : null}
+          {pickedToGenerate.length > 0 ? (
+            <Button size="sm" disabled={busy} onClick={() => setGenerateFor(ids(pickedToGenerate))}>
+              <FileCheck2 className="h-4 w-4" aria-hidden />
+              Generate {pickedToGenerate.length}
+            </Button>
+          ) : null}
+        </div>
+      ) : null}
+
       {roster.isLoading ? (
         <div className="space-y-2 rounded-lg border p-3">
           {Array.from({ length: 6 }, (_, i) => (
@@ -369,12 +486,12 @@ export function RosterPanel({
           <Table>
             <TableHeader>
               <TableRow className="bg-muted/40 hover:bg-muted/40">
-                {canIssue ? (
+                {showSelect ? (
                   <TableHead className="w-10">
                     <Checkbox
-                      aria-label="Select all students ready for a certificate"
+                      aria-label="Select all students you can act on"
                       disabled={selectable.length === 0}
-                      checked={allSelected ? true : someSelected ? "indeterminate" : false}
+                      checked={allSelected ? true : picked.length > 0 ? "indeterminate" : false}
                       onCheckedChange={(on) => {
                         for (const r of selectable) toggle(r.enrollment_id, on === true);
                       }}
@@ -396,13 +513,13 @@ export function RosterPanel({
                 const ready = isReady(row);
                 const complete = row.subject_count > 0 && row.graded_count >= row.subject_count;
                 return (
-                  <TableRow key={row.enrollment_id} data-state={selected.has(row.enrollment_id) ? "selected" : undefined}>
-                    {canIssue ? (
+                  <TableRow key={row.enrollment_id} data-state={isSelectable(row) && selected.has(row.enrollment_id) ? "selected" : undefined}>
+                    {showSelect ? (
                       <TableCell>
                         <Checkbox
                           aria-label={`Select ${row.full_name}`}
-                          disabled={!ready}
-                          checked={selected.has(row.enrollment_id)}
+                          disabled={!isSelectable(row)}
+                          checked={isSelectable(row) && selected.has(row.enrollment_id)}
                           onCheckedChange={(on) => toggle(row.enrollment_id, on === true)}
                         />
                       </TableCell>
@@ -453,6 +570,8 @@ export function RosterPanel({
                             </p>
                           ) : null}
                         </>
+                      ) : row.approval_status !== "draft" ? (
+                        <ApprovalState row={row} />
                       ) : (
                         <ResultBadge result={row.result} pendingLabel={course.is_graded ? undefined : "Not marked"} />
                       )}
@@ -471,16 +590,34 @@ export function RosterPanel({
                           <Button
                             size="sm"
                             variant="outline"
-                            disabled={issue.isPending}
+                            disabled={busy}
                             onClick={() => setGenerateFor([row.enrollment_id])}
                           >
                             Generate
+                          </Button>
+                        ) : canApprove && isSubmitted(row) ? (
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            disabled={busy}
+                            aria-label={`Approve ${row.full_name}`}
+                            onClick={() => approval.mutate({ enrollmentIds: [row.enrollment_id], action: "approve" })}
+                          >
+                            <ShieldCheck className="h-4 w-4" aria-hidden />
+                            Approve
                           </Button>
                         ) : null}
                         <RowMenu
                           row={row}
                           graded={course.is_graded}
                           canWrite={canWrite}
+                          canSendBack={
+                            canApprove &&
+                            !row.issue_id &&
+                            (row.approval_status === "submitted" || row.approval_status === "approved")
+                          }
+                          onSendBack={() => setSendBackIds([row.enrollment_id])}
+                          onRename={() => setRenameId(row.enrollment_id)}
                           canRegenerate={canIssue && Boolean(row.issue_id) && row.issue_status === "issued"}
                           onRegenerate={() => setRegenerateId(row.enrollment_id)}
                           onGrades={() => setGradeFor(row)}
@@ -507,6 +644,22 @@ export function RosterPanel({
           onGenerate={(issueDate) =>
             issue.mutate({ enrollmentIds: generateRows.map((r) => r.enrollment_id), issueDate })
           }
+        />
+      ) : null}
+      {sendBackRows.length > 0 ? (
+        <SendBackDialog
+          students={sendBackRows}
+          pending={approval.isPending}
+          onCancel={() => setSendBackIds(null)}
+          onSend={(note) => approval.mutate({ enrollmentIds: ids(sendBackRows), action: "return", note })}
+        />
+      ) : null}
+      {renameRow ? (
+        <RenameDialog
+          student={renameRow}
+          pending={rename.isPending}
+          onCancel={() => setRenameId(null)}
+          onSave={(name) => rename.mutate({ enrollmentId: renameRow.enrollment_id, name })}
         />
       ) : null}
       {listKind ? (
@@ -608,10 +761,32 @@ function Stepper({
   );
 }
 
+/** Where a student is in the approval, who put them there, and why if sent back. */
+function ApprovalState({ row }: { row: RosterRow }) {
+  if (row.approval_status === "draft") return null;
+  const waiting = row.approval_status === "submitted";
+  const by = waiting ? row.submitted_by_name : row.reviewed_by_name;
+  const at = waiting ? row.submitted_at : row.reviewed_at;
+  return (
+    <div className="max-w-60">
+      <ApprovalBadge status={row.approval_status} />
+      <p className="mt-1 text-xs text-muted-foreground">
+        {[by, at ? formatDay(singaporeDate(at)) : null].filter(Boolean).join(", ")}
+      </p>
+      {row.approval_status === "returned" && row.review_note ? (
+        <p className="mt-1 whitespace-normal break-words text-xs text-foreground">{row.review_note}</p>
+      ) : null}
+    </div>
+  );
+}
+
 function RowMenu({
   row,
   graded,
   canWrite,
+  canSendBack,
+  onSendBack,
+  onRename,
   canRegenerate,
   onRegenerate,
   onGrades,
@@ -620,13 +795,17 @@ function RowMenu({
   row: RosterRow;
   graded: boolean;
   canWrite: boolean;
+  canSendBack: boolean;
+  onSendBack: () => void;
+  onRename: () => void;
   canRegenerate: boolean;
   onRegenerate: () => void;
   onGrades: () => void;
   onStatus: (status: "active" | "completed" | "withdrawn") => void;
 }) {
-  const editable = canWrite && !row.issue_id;
-  if (!graded && !editable && !canRegenerate) return null;
+  const locked = isLocked(row);
+  const editable = canWrite && !locked;
+  if (!graded && !editable && !canRegenerate && !canSendBack) return null;
   return (
     <DropdownMenu>
       <DropdownMenuTrigger asChild>
@@ -635,6 +814,18 @@ function RowMenu({
         </Button>
       </DropdownMenuTrigger>
       <DropdownMenuContent align="end">
+        {canSendBack ? (
+          <DropdownMenuItem onSelect={onSendBack}>
+            <Undo2 className="mr-2 h-4 w-4" />
+            Send back…
+          </DropdownMenuItem>
+        ) : null}
+        {editable ? (
+          <DropdownMenuItem onSelect={onRename}>
+            <Pencil className="mr-2 h-4 w-4" />
+            Edit name…
+          </DropdownMenuItem>
+        ) : null}
         {canRegenerate ? (
           <DropdownMenuItem onSelect={onRegenerate}>
             <RefreshCw className="mr-2 h-4 w-4" />
@@ -643,13 +834,13 @@ function RowMenu({
         ) : null}
         {graded ? (
           <DropdownMenuItem onSelect={onGrades}>
-            <Pencil className="mr-2 h-4 w-4" />
-            {row.issue_id ? "View grades" : "Edit grades"}
+            <Grid3x3 className="mr-2 h-4 w-4" />
+            {locked ? "View grades" : "Edit grades"}
           </DropdownMenuItem>
         ) : null}
         {editable ? (
           <>
-            {graded ? <DropdownMenuSeparator /> : null}
+            <DropdownMenuSeparator />
             {!graded && row.enrollment_status !== "completed" ? (
               <DropdownMenuItem onSelect={() => onStatus("completed")}>Mark as passed</DropdownMenuItem>
             ) : null}
