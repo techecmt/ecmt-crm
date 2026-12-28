@@ -37,7 +37,7 @@ export function useIssuedVersions(issueId: string, enabled = true) {
   });
 }
 
-function useObjectUrl(blob: Blob | undefined): string | null {
+export function useObjectUrl(blob: Blob | undefined): string | null {
   const [url, setUrl] = React.useState<string | null>(null);
   React.useEffect(() => {
     if (!blob) return setUrl(null);
@@ -49,7 +49,7 @@ function useObjectUrl(blob: Blob | undefined): string | null {
 }
 
 /** A whole PDF page fitted to the space available. */
-function PdfFrame({
+export function PdfFrame({
   url,
   loading,
   error,

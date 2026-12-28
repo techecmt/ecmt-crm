@@ -6,6 +6,8 @@ import {
   ArrowLeft,
   CalendarDays,
   Check,
+  ChevronDown,
+  ClipboardList,
   Download,
   Eye,
   FileCheck2,
@@ -30,6 +32,7 @@ import {
   RegenerateDialog,
   useIssuedVersions,
 } from "@/components/certificates/certificate-dialogs";
+import { BatchListDialog } from "@/components/certificates/batch-list-dialog";
 import { Notice } from "@/components/certificates/certificates-page-client";
 import {
   api,
@@ -57,6 +60,7 @@ import {
 import { Input } from "@/components/ui/input";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
+import { LIST_TITLES, type BatchListKind } from "@/lib/certificates/batch-list";
 import { singaporeDate } from "@/lib/certificates/template-data";
 import { cn } from "@/lib/utils";
 
@@ -97,6 +101,7 @@ export function RosterPanel({
   const [selected, setSelected] = React.useState<Set<string>>(new Set());
   /** Students waiting for an issue date in the generate dialog. */
   const [generateFor, setGenerateFor] = React.useState<string[] | null>(null);
+  const [listKind, setListKind] = React.useState<BatchListKind | null>(null);
   const [previewId, setPreviewId] = React.useState<string | null>(null);
   const [regenerateId, setRegenerateId] = React.useState<string | null>(null);
   const rosterKey = ["certificates", "roster", batch.id];
@@ -235,6 +240,24 @@ export function RosterPanel({
                 <Grid3x3 className="mr-2 h-4 w-4" />
                 {canGrade ? "Enter grades" : "View grades"}
               </Button>
+            ) : null}
+            {rows.length > 0 ? (
+              <DropdownMenu>
+                <DropdownMenuTrigger asChild>
+                  <Button variant="outline">
+                    <ClipboardList className="h-4 w-4" aria-hidden />
+                    Print lists
+                    <ChevronDown className="h-4 w-4 text-muted-foreground" aria-hidden />
+                  </Button>
+                </DropdownMenuTrigger>
+                <DropdownMenuContent align="end">
+                  {(["graduates", "collection"] as const).map((kind) => (
+                    <DropdownMenuItem key={kind} onSelect={() => setListKind(kind)}>
+                      {LIST_TITLES[kind]}
+                    </DropdownMenuItem>
+                  ))}
+                </DropdownMenuContent>
+              </DropdownMenu>
             ) : null}
             {canIssue ? (
               <Button disabled={generateIds.length === 0 || issue.isPending} onClick={() => setGenerateFor(generateIds)}>
@@ -484,6 +507,15 @@ export function RosterPanel({
           onGenerate={(issueDate) =>
             issue.mutate({ enrollmentIds: generateRows.map((r) => r.enrollment_id), issueDate })
           }
+        />
+      ) : null}
+      {listKind ? (
+        <BatchListDialog
+          kind={listKind}
+          batch={batch}
+          course={course}
+          rows={rows}
+          onClose={() => setListKind(null)}
         />
       ) : null}
       {previewRow ? (

@@ -1,8 +1,8 @@
 import "server-only";
 
 /**
- * Converts a filled .docx to PDF through the Gotenberg service
- * (services/pdf-renderer, LibreOffice with the college's fonts installed).
+ * Makes PDFs through the Gotenberg service (services/pdf-renderer): filled .docx
+ * files with LibreOffice and the college's fonts, printed lists from HTML.
  *
  *   CERT_PDF_RENDERER_URL       e.g. https://cert-pdf-renderer-xxxx.a.run.app
  *   CERT_PDF_RENDERER_USERNAME  basic auth, set on the service too
@@ -16,11 +16,6 @@ export function pdfRendererConfigured(): boolean {
 }
 
 export async function convertDocxToPdf(docx: Uint8Array, fileName = "document.docx"): Promise<Uint8Array> {
-  const baseUrl = process.env.CERT_PDF_RENDERER_URL?.trim().replace(/\/+$/, "");
-  if (!baseUrl) {
-    throw new Error("The PDF renderer is not set up yet (CERT_PDF_RENDERER_URL is missing)");
-  }
-
   const form = new FormData();
   form.append(
     "files",
@@ -29,6 +24,23 @@ export async function convertDocxToPdf(docx: Uint8Array, fileName = "document.do
     }),
     fileName,
   );
+  return render("/forms/libreoffice/convert", form);
+}
+
+/** Page size and margins come from the document's @page rule. */
+export async function convertHtmlToPdf(html: string): Promise<Uint8Array> {
+  const form = new FormData();
+  form.append("files", new Blob([html], { type: "text/html" }), "index.html");
+  form.append("preferCssPageSize", "true");
+  form.append("printBackground", "true");
+  return render("/forms/chromium/convert/html", form);
+}
+
+async function render(path: string, form: FormData): Promise<Uint8Array> {
+  const baseUrl = process.env.CERT_PDF_RENDERER_URL?.trim().replace(/\/+$/, "");
+  if (!baseUrl) {
+    throw new Error("The PDF renderer is not set up yet (CERT_PDF_RENDERER_URL is missing)");
+  }
 
   const headers: Record<string, string> = {};
   const user = process.env.CERT_PDF_RENDERER_USERNAME;
@@ -37,7 +49,7 @@ export async function convertDocxToPdf(docx: Uint8Array, fileName = "document.do
     headers.Authorization = `Basic ${Buffer.from(`${user}:${password}`).toString("base64")}`;
   }
 
-  const response = await fetch(`${baseUrl}/forms/libreoffice/convert`, {
+  const response = await fetch(`${baseUrl}${path}`, {
     method: "POST",
     headers,
     body: form,
