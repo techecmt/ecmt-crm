@@ -7,12 +7,14 @@ import {
   CalendarDays,
   Check,
   Download,
+  Eye,
   FileCheck2,
   Grid3x3,
   Hash,
   Lock,
   MoreHorizontal,
   Pencil,
+  RefreshCw,
   Search,
   UserPlus,
   Users,
@@ -21,6 +23,13 @@ import { toast } from "sonner";
 
 import { AddStudentsDialog } from "@/components/certificates/add-students-dialog";
 import { EmptyState } from "@/components/certificates/batches-panel";
+import {
+  CertificatePreviewDialog,
+  GenerateDialog,
+  KIND_LABELS,
+  RegenerateDialog,
+  useIssuedVersions,
+} from "@/components/certificates/certificate-dialogs";
 import { Notice } from "@/components/certificates/certificates-page-client";
 import {
   api,
@@ -39,27 +48,30 @@ import { IssuedBadge, ResultBadge } from "@/components/certificates/status";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from "@/components/ui/dialog";
-import {
   DropdownMenu,
   DropdownMenuContent,
   DropdownMenuItem,
-  DropdownMenuLabel,
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { Input } from "@/components/ui/input";
-import { Label } from "@/components/ui/label";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { singaporeDate } from "@/lib/certificates/template-data";
 import { cn } from "@/lib/utils";
+
+type IssuedRow = RosterRow & { issue_id: string };
+
+/** The number format in words a person can read: "ACIM-2026-[ID]-01". */
+function numberFormat(pattern: string, courseCode: string, batch: Batch): string {
+  return pattern
+    .replace("{COURSE}", courseCode)
+    .replace(/\{BATCH\}|\{INTAKE\}/, batch.code)
+    .replace("{YEAR}", (batch.start_date ?? new Date().toISOString()).slice(0, 4))
+    .replace("{ID}", "[ID]")
+    .replace(/\{SEQ:(\d+)\}/, (_, width: string) => "1".padStart(Number(width), "0"))
+    .replace("{SEQ}", "1");
+}
 
 type Filter = "all" | "pending" | "ready" | "issued" | "fail";
 
@@ -85,6 +97,8 @@ export function RosterPanel({
   const [selected, setSelected] = React.useState<Set<string>>(new Set());
   /** Students waiting for an issue date in the generate dialog. */
   const [generateFor, setGenerateFor] = React.useState<string[] | null>(null);
+  const [previewId, setPreviewId] = React.useState<string | null>(null);
+  const [regenerateId, setRegenerateId] = React.useState<string | null>(null);
   const rosterKey = ["certificates", "roster", batch.id];
 
   const roster = useQuery({
@@ -159,6 +173,12 @@ export function RosterPanel({
   const someSelected = selectable.some((r) => selected.has(r.enrollment_id));
   const generateIds = selectedReady.length ? selectedReady.map((r) => r.enrollment_id) : rows.filter(isReady).map((r) => r.enrollment_id);
 
+  const generateRows = rows.filter((r) => generateFor?.includes(r.enrollment_id));
+  const issuedRow = (id: string | null) =>
+    rows.find((r): r is IssuedRow => Boolean(id && r.issue_id) && r.enrollment_id === id);
+  const previewRow = issuedRow(previewId);
+  const regenerateRow = issuedRow(regenerateId);
+
   const toggle = (id: string, on: boolean) =>
     setSelected((current) => {
       const next = new Set(current);
@@ -174,7 +194,7 @@ export function RosterPanel({
           <ArrowLeft className="mr-1.5 h-4 w-4" />
           All batches
         </Button>
-        <div className="flex flex-col gap-3 lg:flex-row lg:items-end lg:justify-between">
+        <div className="flex flex-col gap-3 lg:flex-row lg:items-end lg:justify-between lg:gap-6">
           <div className="min-w-0">
             <h2 className="flex flex-wrap items-baseline gap-x-3 gap-y-1 text-xl font-semibold tracking-tight">
               <span className="font-mono">
@@ -187,7 +207,7 @@ export function RosterPanel({
             <dl className="mt-1.5 flex flex-wrap gap-x-5 gap-y-1 text-sm text-muted-foreground">
               <div className="flex items-center gap-1.5">
                 <dt className="sr-only">Course</dt>
-                <dd className="line-clamp-1">{course.title}</dd>
+                <dd>{course.title}</dd>
               </div>
               <div className="flex items-center gap-1.5">
                 <CalendarDays className="h-3.5 w-3.5" aria-hidden />
@@ -199,11 +219,11 @@ export function RosterPanel({
               <div className="flex items-center gap-1.5">
                 <Hash className="h-3.5 w-3.5" aria-hidden />
                 <dt className="sr-only">Certificate number format</dt>
-                <dd className="font-mono text-xs">{course.number_pattern}</dd>
+                <dd className="font-mono text-xs">{numberFormat(course.number_pattern, course.code, batch)}</dd>
               </div>
             </dl>
           </div>
-          <div className="flex flex-wrap gap-2">
+          <div className="flex shrink-0 flex-wrap gap-2">
             {canWrite ? (
               <Button variant="outline" onClick={() => setAddOpen(true)}>
                 <UserPlus className="mr-2 h-4 w-4" />
@@ -223,7 +243,11 @@ export function RosterPanel({
                   ? "Generating…"
                   : selectedReady.length
                     ? `Generate ${selectedReady.length} selected`
-                    : `Generate for ${counts.ready} passed`}
+                    : counts.ready
+                      ? `Generate for ${counts.ready} passed`
+                      : counts.issued
+                        ? "No one left to generate"
+                        : "Generate"}
               </Button>
             ) : null}
           </div>
@@ -372,7 +396,7 @@ export function RosterPanel({
                     </TableCell>
                     <TableCell>
                       {row.locked_certificate_no ? (
-                        <span className="inline-flex items-center gap-1.5 font-mono text-sm">
+                        <span className="inline-flex items-center gap-1.5 whitespace-nowrap font-mono text-sm">
                           <Lock className="h-3 w-3 text-muted-foreground" aria-label="Locked" />
                           {row.locked_certificate_no}
                         </span>
@@ -398,7 +422,14 @@ export function RosterPanel({
                     ) : null}
                     <TableCell>
                       {row.issue_id ? (
-                        <IssuedBadge />
+                        <>
+                          <IssuedBadge revoked={row.issue_status === "revoked"} />
+                          {row.issued_at ? (
+                            <p className="mt-1 whitespace-nowrap text-xs text-muted-foreground">
+                              {formatDay(singaporeDate(row.issued_at))}
+                            </p>
+                          ) : null}
+                        </>
                       ) : (
                         <ResultBadge result={row.result} pendingLabel={course.is_graded ? undefined : "Not marked"} />
                       )}
@@ -406,7 +437,13 @@ export function RosterPanel({
                     <TableCell className="text-right">
                       <div className="flex items-center justify-end gap-1">
                         {row.issue_id ? (
-                          <DownloadMenu issueId={row.issue_id} revoked={row.issue_status === "revoked"} />
+                          <>
+                            <Button size="sm" variant="outline" onClick={() => setPreviewId(row.enrollment_id)}>
+                              <Eye className="h-4 w-4" aria-hidden />
+                              Preview
+                            </Button>
+                            <DownloadMenu issueId={row.issue_id} name={row.full_name} />
+                          </>
                         ) : ready && canIssue ? (
                           <Button
                             size="sm"
@@ -421,6 +458,8 @@ export function RosterPanel({
                           row={row}
                           graded={course.is_graded}
                           canWrite={canWrite}
+                          canRegenerate={canIssue && Boolean(row.issue_id) && row.issue_status === "issued"}
+                          onRegenerate={() => setRegenerateId(row.enrollment_id)}
                           onGrades={() => setGradeFor(row)}
                           onStatus={(status) => setStatus.mutate({ enrollmentId: row.enrollment_id, status })}
                         />
@@ -435,14 +474,44 @@ export function RosterPanel({
       )}
 
       <AddStudentsDialog batch={batch} course={course as Course} open={addOpen} onOpenChange={setAddOpen} onAdded={refresh} />
-      {generateFor ? (
+      {generateRows.length > 0 ? (
         <GenerateDialog
-          count={generateFor.length}
+          students={generateRows}
           graded={course.is_graded}
           endDate={batch.end_date}
           pending={issue.isPending}
           onCancel={() => setGenerateFor(null)}
-          onGenerate={(issueDate) => issue.mutate({ enrollmentIds: generateFor, issueDate })}
+          onGenerate={(issueDate) =>
+            issue.mutate({ enrollmentIds: generateRows.map((r) => r.enrollment_id), issueDate })
+          }
+        />
+      ) : null}
+      {previewRow ? (
+        <CertificatePreviewDialog
+          row={previewRow}
+          onOpenChange={(open) => !open && setPreviewId(null)}
+          onRegenerate={
+            canIssue && previewRow.issue_status === "issued"
+              ? () => {
+                  setPreviewId(null);
+                  setRegenerateId(previewRow.enrollment_id);
+                }
+              : undefined
+          }
+        />
+      ) : null}
+      {regenerateRow ? (
+        <RegenerateDialog
+          row={regenerateRow}
+          graded={course.is_graded}
+          endDate={batch.end_date}
+          canEditName={canWrite}
+          onCancel={() => setRegenerateId(null)}
+          onDone={() => {
+            setRegenerateId(null);
+            setPreviewId(regenerateRow.enrollment_id);
+            refresh();
+          }}
         />
       ) : null}
       <GradeSheetPanel
@@ -462,71 +531,6 @@ export function RosterPanel({
         />
       ) : null}
     </div>
-  );
-}
-
-function GenerateDialog({
-  count,
-  graded,
-  endDate,
-  pending,
-  onCancel,
-  onGenerate,
-}: {
-  count: number;
-  graded: boolean;
-  endDate: string | null;
-  pending: boolean;
-  onCancel: () => void;
-  onGenerate: (issueDate: string) => void;
-}) {
-  const [issueDate, setIssueDate] = React.useState(() => singaporeDate(new Date().toISOString()));
-  const beforeEnd = Boolean(issueDate && endDate && issueDate < endDate.slice(0, 10));
-  return (
-    <Dialog open onOpenChange={(open) => !open && !pending && onCancel()}>
-      <DialogContent>
-        <DialogHeader>
-          <DialogTitle>
-            Generate {count} certificate{count === 1 ? "" : "s"}
-          </DialogTitle>
-          <DialogDescription>
-            The issue date is printed on the certificate{graded ? " and mark sheet" : ""}. It cannot be changed after
-            generating.
-          </DialogDescription>
-        </DialogHeader>
-        <form
-          id="generate-certificates"
-          className="grid gap-2"
-          onSubmit={(event) => {
-            event.preventDefault();
-            if (issueDate && !pending) onGenerate(issueDate);
-          }}
-        >
-          <Label htmlFor="issue-date">Issue date</Label>
-          <Input
-            id="issue-date"
-            type="date"
-            required
-            value={issueDate}
-            disabled={pending}
-            onChange={(e) => setIssueDate(e.target.value)}
-          />
-          {beforeEnd ? (
-            <p className="text-sm text-amber-700 dark:text-amber-400">
-              This is before the course ends ({formatDay(endDate)}).
-            </p>
-          ) : null}
-        </form>
-        <DialogFooter>
-          <Button variant="outline" onClick={onCancel} disabled={pending}>
-            Cancel
-          </Button>
-          <Button type="submit" form="generate-certificates" disabled={!issueDate || pending}>
-            {pending ? "Generating…" : "Generate"}
-          </Button>
-        </DialogFooter>
-      </DialogContent>
-    </Dialog>
   );
 }
 
@@ -576,17 +580,21 @@ function RowMenu({
   row,
   graded,
   canWrite,
+  canRegenerate,
+  onRegenerate,
   onGrades,
   onStatus,
 }: {
   row: RosterRow;
   graded: boolean;
   canWrite: boolean;
+  canRegenerate: boolean;
+  onRegenerate: () => void;
   onGrades: () => void;
   onStatus: (status: "active" | "completed" | "withdrawn") => void;
 }) {
   const editable = canWrite && !row.issue_id;
-  if (!graded && !editable) return null;
+  if (!graded && !editable && !canRegenerate) return null;
   return (
     <DropdownMenu>
       <DropdownMenuTrigger asChild>
@@ -595,6 +603,12 @@ function RowMenu({
         </Button>
       </DropdownMenuTrigger>
       <DropdownMenuContent align="end">
+        {canRegenerate ? (
+          <DropdownMenuItem onSelect={onRegenerate}>
+            <RefreshCw className="mr-2 h-4 w-4" />
+            Regenerate…
+          </DropdownMenuItem>
+        ) : null}
         {graded ? (
           <DropdownMenuItem onSelect={onGrades}>
             <Pencil className="mr-2 h-4 w-4" />
@@ -620,40 +634,32 @@ function RowMenu({
   );
 }
 
-function DownloadMenu({ issueId, revoked }: { issueId: string; revoked: boolean }) {
+function DownloadMenu({ issueId, name }: { issueId: string; name: string }) {
   const [open, setOpen] = React.useState(false);
-  const files = useQuery({
-    queryKey: ["certificates", "files", issueId],
-    queryFn: () =>
-      api<{ files: { id: string; kind: string; format: string; file_name: string; url: string }[] }>(
-        `/api/certificates/files?issueId=${issueId}`,
-      ),
-    enabled: open,
-    // Links are signed for 5 minutes.
-    staleTime: 60_000,
-  });
-  const pdfs = (files.data?.files ?? []).filter((f) => f.format === "pdf");
+  const issued = useIssuedVersions(issueId, open);
+  const files = issued.data?.versions.find((v) => v.version === issued.data.current)?.files ?? [];
 
   return (
     <DropdownMenu open={open} onOpenChange={setOpen}>
       <DropdownMenuTrigger asChild>
-        <Button size="sm" variant="outline">
-          <Download className="mr-2 h-4 w-4" />
-          {revoked ? "Revoked" : "Download"}
+        <Button size="sm" variant="outline" aria-label={`Download files for ${name}`}>
+          <Download className="h-4 w-4" aria-hidden />
+          Download
         </Button>
       </DropdownMenuTrigger>
       <DropdownMenuContent align="end">
-        <DropdownMenuLabel>PDF files</DropdownMenuLabel>
-        {files.isLoading ? (
+        {issued.isLoading ? (
           <DropdownMenuItem disabled>Loading…</DropdownMenuItem>
-        ) : files.error ? (
-          <DropdownMenuItem disabled>{(files.error as Error).message}</DropdownMenuItem>
-        ) : pdfs.length === 0 ? (
+        ) : issued.error ? (
+          <DropdownMenuItem disabled>{(issued.error as Error).message}</DropdownMenuItem>
+        ) : files.length === 0 ? (
           <DropdownMenuItem disabled>No files</DropdownMenuItem>
         ) : (
-          pdfs.map((file) => (
+          files.map((file) => (
             <DropdownMenuItem key={file.id} asChild>
-              <a href={file.url}>{file.kind === "marksheet" ? "Mark sheet" : "Certificate"}</a>
+              <a href={file.url}>
+                {KIND_LABELS[file.kind] ?? file.kind} · {file.format === "pdf" ? "PDF" : "Word"}
+              </a>
             </DropdownMenuItem>
           ))
         )}

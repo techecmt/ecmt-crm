@@ -1,7 +1,7 @@
 import { NextRequest } from "next/server";
 
-import { certRoute, readJson } from "@/lib/certificates/api";
-import { issueCertificate, type IssueResult } from "@/lib/certificates/issue";
+import { certRoute, readJson, requiredString } from "@/lib/certificates/api";
+import { issueCertificate, reissueCertificate, type IssueResult } from "@/lib/certificates/issue";
 import { issuedAtFor } from "@/lib/certificates/template-data";
 
 export const dynamic = "force-dynamic";
@@ -25,4 +25,18 @@ export async function POST(request: NextRequest) {
     for (const id of [...new Set(ids)]) results.push(await issueCertificate(id, issuedAt));
     return { results };
   })();
+}
+
+/** Regenerates one issued certificate as a new version; the number stays the same. */
+export async function PATCH(request: NextRequest) {
+  const body = await readJson<{ issueId: unknown; issueDate: unknown; name: unknown; note: unknown }>(request);
+  const text = (value: unknown) => (typeof value === "string" ? value : null);
+  return certRoute(() =>
+    reissueCertificate({
+      issueId: requiredString(body.issueId, "Choose a certificate"),
+      issueDate: text(body.issueDate),
+      name: text(body.name),
+      note: text(body.note),
+    }),
+  )();
 }

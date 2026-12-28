@@ -255,12 +255,13 @@ export async function templateFileUrl(templateId: string): Promise<string> {
 }
 
 /**
- * The template filled with a sample student. A PDF when the renderer is set
+ * The template filled with a sample student, or as designed with its {{fields}}
+ * showing when `blank` is set. A PDF when the renderer is set
  * up, otherwise the filled .docx.
  */
 export async function renderTemplatePreview(
   templateId: string,
-  options: { format?: "pdf" | "docx" } = {},
+  options: { format?: "pdf" | "docx"; blank?: boolean } = {},
 ): Promise<{ bytes: Uint8Array; contentType: string; fileName: string }> {
   const row = await getTemplateRow(templateId);
   const [source, fields, sample] = await Promise.all([
@@ -268,7 +269,9 @@ export async function renderTemplatePreview(
     loadTemplateFields(templateId),
     sampleFor(row),
   ]);
-  const docx = fillTemplate(source, fields, sample, row.kind === "marksheet" ? "mark sheet" : "certificate");
+  const docx = options.blank
+    ? source
+    : fillTemplate(source, fields, sample, row.kind === "marksheet" ? "mark sheet" : "certificate");
   const base = `preview-${row.original_file_name.replace(/\.docx$/i, "")}`.replace(/[^A-Za-z0-9._-]+/g, "_");
   if (options.format !== "docx" && pdfRendererConfigured()) {
     return { bytes: await convertDocxToPdf(docx, "preview.docx"), contentType: "application/pdf", fileName: `${base}.pdf` };

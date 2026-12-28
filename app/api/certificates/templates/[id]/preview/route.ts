@@ -8,7 +8,7 @@ export const maxDuration = 120;
 
 /**
  * The template filled with a sample student: PDF when the renderer is set up,
- * otherwise .docx. ?format=docx always returns .docx; ?inline=1 marks it for
+ * otherwise .docx. ?blank=1 leaves the {{fields}} unfilled. ?format=docx always returns .docx; ?inline=1 marks it for
  * display rather than download.
  */
 export async function GET(request: NextRequest, { params }: { params: Promise<{ id: string }> }) {
@@ -18,7 +18,10 @@ export async function GET(request: NextRequest, { params }: { params: Promise<{ 
   const { id } = await params;
   try {
     const wantsDocx = request.nextUrl.searchParams.get("format") === "docx";
-    const preview = await renderTemplatePreview(id, { format: wantsDocx ? "docx" : undefined });
+    const preview = await renderTemplatePreview(id, {
+      format: wantsDocx ? "docx" : undefined,
+      blank: request.nextUrl.searchParams.get("blank") === "1",
+    });
     const inline = preview.contentType === "application/pdf" || request.nextUrl.searchParams.get("inline") === "1";
     return new NextResponse(Buffer.from(preview.bytes), {
       headers: {

@@ -45,7 +45,15 @@ export function ResultBadge({ result, pendingLabel }: { result: EnrollmentResult
   );
 }
 
-export function IssuedBadge() {
+export function IssuedBadge({ revoked = false }: { revoked?: boolean }) {
+  if (revoked) {
+    return (
+      <span className="inline-flex items-center gap-1 whitespace-nowrap rounded-full border border-red-200 bg-red-50 px-2 py-0.5 text-xs font-medium text-red-800 dark:border-red-900 dark:bg-red-950 dark:text-red-300">
+        <Ban className="h-3.5 w-3.5" aria-hidden />
+        Revoked
+      </span>
+    );
+  }
   return (
     <span className="inline-flex items-center gap-1 whitespace-nowrap rounded-full border border-sky-200 bg-sky-50 px-2 py-0.5 text-xs font-medium text-sky-800 dark:border-sky-900 dark:bg-sky-950 dark:text-sky-300">
       <FileCheck2 className="h-3.5 w-3.5" aria-hidden />

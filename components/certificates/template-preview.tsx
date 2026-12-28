@@ -12,7 +12,9 @@ type View = "template" | "sample";
 
 /**
  * Shows a template in the browser, no download needed.
- *   Template          the Word file as designed, {{fields}} visible
+ *   Template          the Word file as designed, {{fields}} visible; a PDF when
+ *                     the renderer is set up, because the browser drawing
+ *                     leaves out Word text boxes
  *   Sample student    filled with the sample student; the real PDF when the
  *                     renderer is set up, otherwise the filled Word file
  * Word files are drawn by docx-preview with the fonts installed on this
@@ -44,7 +46,9 @@ export function TemplatePreviewDialog({
 
   const url =
     view === "template"
-      ? `/api/certificates/templates/${templateId}/file?inline=1`
+      ? rendererConfigured
+        ? `/api/certificates/templates/${templateId}/preview?blank=1&inline=1`
+        : `/api/certificates/templates/${templateId}/file?inline=1`
       : `/api/certificates/templates/${templateId}/preview?inline=1`;
   const downloadUrl =
     view === "template"
@@ -177,7 +181,7 @@ export function TemplatePreviewDialog({
             </div>
           ) : null}
           {state.error ? <p className="p-6 text-sm text-red-700 dark:text-red-400">{state.error}</p> : null}
-          {state.pdfUrl ? <iframe title={`${name} preview`} src={state.pdfUrl} className="h-full w-full" /> : null}
+          {state.pdfUrl ? <iframe title={`${name} preview`} src={`${state.pdfUrl}#navpanes=0&view=Fit`} className="h-full w-full" /> : null}
           <div ref={styleRef} />
           <div
             ref={bodyRef}

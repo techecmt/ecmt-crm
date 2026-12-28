@@ -6,9 +6,10 @@ import { createAdminClient } from "@/lib/supabase/admin";
 import { createClient } from "@/lib/supabase/server";
 
 import { convertDocxToPdf } from "./pdf";
-import { formatCertificateDate, type IssueSnapshot, type TemplateKind } from "./template-data";
+import { formatCertificateDate, issuedAtFor, singaporeDate, type IssueSnapshot, type TemplateKind } from "./template-data";
 import {
   CERTIFICATES_BUCKET,
+  DOCX_TYPE,
   downloadTemplateFile,
   fillTemplate,
   loadTemplateFields,
@@ -54,7 +55,8 @@ async function renderTemplate(template: TemplateRow, snapshot: IssueSnapshot) {
   return { docx, pdf };
 }
 
-async function buildSnapshot(enrollmentId: string, issuedAt: string, verificationCode: string) {
+/** printedName replaces the student's saved name on the certificate. */
+async function buildSnapshot(enrollmentId: string, issuedAt: string, verificationCode: string, printedName?: string) {
   const supabase = await createClient();
   const { data, error } = await supabase
     .from("cert_enrollments")
@@ -114,6 +116,7 @@ async function buildSnapshot(enrollmentId: string, issuedAt: string, verificatio
   ]);
   const gradeBySubject = new Map((grades ?? []).map((g) => [g.subject_id as string, g.grade as string]));
 
+  const nameOnCertificate = printedName || student.name_on_certificate || student.full_name;
   const identity =
     student.print_id_type === "passport"
       ? student.passport_no ?? ""
@@ -123,7 +126,7 @@ async function buildSnapshot(enrollmentId: string, issuedAt: string, verificatio
 
   const snapshot: IssueSnapshot = {
     full_name: student.full_name,
-    name_on_certificate: student.name_on_certificate || student.full_name,
+    name_on_certificate: nameOnCertificate,
     course_title: course.title_on_certificate || course.title,
     start_date_label: formatCertificateDate(intake.start_date, null),
     end_date_label: formatCertificateDate(intake.end_date, null),
@@ -131,7 +134,7 @@ async function buildSnapshot(enrollmentId: string, issuedAt: string, verificatio
     student: {
       id: student.id,
       fullName: student.full_name,
-      nameOnCertificate: student.name_on_certificate || student.full_name,
+      nameOnCertificate,
       identity: identity.replace(/\s+/g, "").toUpperCase(),
       identityType: student.print_id_type,
       nric: student.nric ?? "",
@@ -164,8 +167,56 @@ function safeFileName(value: string): string {
   return value.replace(/[^A-Za-z0-9._-]+/g, "_");
 }
 
+type SnapshotCourse = Awaited<ReturnType<typeof buildSnapshot>>["course"];
+
+function documentKinds(course: SnapshotCourse): TemplateKind[] {
+  return course.is_graded ? ["certificate", "marksheet"] : ["certificate"];
+}
+
+async function renderDocument(snapshot: IssueSnapshot, course: SnapshotCourse, kind: TemplateKind) {
+  const template = await pickTemplate(course.college_id, course.id, kind);
+  if (!template) throw new Error(`No ${kind === "marksheet" ? "mark sheet" : "certificate"} template for ${course.code}`);
+  return { templateId: template.id, ...(await renderTemplate(template, snapshot)) };
+}
+
 /**
- * Issues one certificate (and mark sheet for graded courses). Never re-issues.
+ * Renders and stores every document of one version. Stored paths are added to
+ * `uploaded` as they are written, so the caller can remove them on failure.
+ */
+async function createDocuments(snapshot: IssueSnapshot, course: SnapshotCourse, folder: string, uploaded: string[]) {
+  const admin = createAdminClient();
+  const templateIds: Record<string, string> = {};
+  const files: object[] = [];
+  for (const kind of documentKinds(course)) {
+    const { templateId, docx, pdf } = await renderDocument(snapshot, course, kind);
+    templateIds[kind] = templateId;
+    const baseName = safeFileName(`${snapshot.issue.certificateNo}-${kind}`);
+    for (const [format, bytes, contentType] of [
+      ["pdf", pdf, "application/pdf"],
+      ["docx", docx, DOCX_TYPE],
+    ] as const) {
+      const path = `${course.college_id}/${folder}/${kind}.${format}`;
+      const { error: uploadError } = await admin.storage
+        .from(CERTIFICATES_BUCKET)
+        .upload(path, bytes, { contentType, upsert: false });
+      if (uploadError) throw new Error(`Could not store the ${kind} file: ${uploadError.message}`);
+      uploaded.push(path);
+      files.push({
+        kind,
+        format,
+        storage_path: path,
+        file_name: `${baseName}.${format}`,
+        byte_size: bytes.byteLength,
+        sha256: createHash("sha256").update(bytes).digest("hex"),
+      });
+    }
+  }
+  return { templateIds, files };
+}
+
+/**
+ * Issues one certificate (and mark sheet for graded courses). Already issued
+ * ones are refused; see reissueCertificate.
  * issuedAt is the date printed on both documents.
  */
 export async function issueCertificate(enrollmentId: string, issuedAt = new Date().toISOString()): Promise<IssueResult> {
@@ -191,37 +242,7 @@ export async function issueCertificate(enrollmentId: string, issuedAt = new Date
   try {
     const { snapshot, studentId, intakeId, course } = await buildSnapshot(enrollmentId, issuedAt, verificationCode);
 
-    const kinds: TemplateKind[] = course.is_graded ? ["certificate", "marksheet"] : ["certificate"];
-    const templateIds: Record<string, string> = {};
-    const files: object[] = [];
-
-    for (const kind of kinds) {
-      const template = await pickTemplate(course.college_id, course.id, kind);
-      if (!template) throw new Error(`No ${kind === "marksheet" ? "mark sheet" : "certificate"} template for ${course.code}`);
-      templateIds[kind] = template.id;
-
-      const { docx, pdf } = await renderTemplate(template, snapshot);
-      const baseName = safeFileName(`${snapshot.issue.certificateNo}-${kind}`);
-      for (const [format, bytes, contentType] of [
-        ["pdf", pdf, "application/pdf"],
-        ["docx", docx, "application/vnd.openxmlformats-officedocument.wordprocessingml.document"],
-      ] as const) {
-        const path = `${course.college_id}/${issueId}/v1/${kind}.${format}`;
-        const { error: uploadError } = await admin.storage
-          .from(CERTIFICATES_BUCKET)
-          .upload(path, bytes, { contentType, upsert: false });
-        if (uploadError) throw new Error(`Could not store the ${kind} file: ${uploadError.message}`);
-        uploaded.push(path);
-        files.push({
-          kind,
-          format,
-          storage_path: path,
-          file_name: `${baseName}.${format}`,
-          byte_size: bytes.byteLength,
-          sha256: createHash("sha256").update(bytes).digest("hex"),
-        });
-      }
-    }
+    const { templateIds, files } = await createDocuments(snapshot, course, `${issueId}/v1`, uploaded);
 
     const { error: recordError } = await supabase.rpc("cert_record_issue", {
       p_issue: {
@@ -252,6 +273,89 @@ export async function issueCertificate(enrollmentId: string, issuedAt = new Date
   }
 }
 
+/** A name as printed: single spaces, no line breaks. Undefined keeps the saved name. */
+function cleanName(value: string | null | undefined): string | undefined {
+  const name = value?.replace(/\s+/g, " ").trim();
+  if (name && name.length > 120) throw new Error("The name is too long");
+  return name || undefined;
+}
+
+async function requireIssue(collegeId: string): Promise<void> {
+  const supabase = await createClient();
+  const { data, error } = await supabase.rpc("cert_can", { p_perm: "issue.create", p_college: collegeId });
+  if (error) throw new Error(error.message);
+  if (data !== true) throw new Error("You cannot generate certificates for this college");
+}
+
+/** The PDF a student would get, with nothing stored or issued. */
+export async function previewDocument(input: {
+  enrollmentId: string;
+  kind: TemplateKind;
+  issuedAt: string;
+  name?: string | null;
+}): Promise<Uint8Array> {
+  const { snapshot, course } = await buildSnapshot(input.enrollmentId, input.issuedAt, "PREVIEW", cleanName(input.name));
+  await requireIssue(course.college_id);
+  if (!documentKinds(course).includes(input.kind)) throw new Error("This course has no mark sheet");
+  return (await renderDocument(snapshot, course, input.kind)).pdf;
+}
+
+/**
+ * Makes a new version of an issued certificate from today's template and
+ * student details. The number and verification code stay the same, and earlier
+ * versions are kept.
+ */
+export async function reissueCertificate(input: {
+  issueId: string;
+  issueDate?: string | null;
+  name?: string | null;
+  note?: string | null;
+}): Promise<{ version: number }> {
+  const supabase = await createClient();
+  const { data: issue, error } = await supabase
+    .from("cert_issues")
+    .select("id, college_id, enrollment_id, certificate_no, verification_code, status, current_version, issued_at")
+    .eq("id", input.issueId)
+    .maybeSingle();
+  if (error || !issue) throw new Error(error?.message || "Certificate not found");
+  await requireIssue(issue.college_id as string);
+  if (issue.status !== "issued") throw new Error("A revoked certificate cannot be regenerated");
+  if (!issue.enrollment_id) throw new Error("This certificate is not linked to a batch, so it cannot be regenerated");
+
+  const currentIssuedAt = issue.issued_at as string;
+  const issuedAt =
+    !input.issueDate || input.issueDate === singaporeDate(currentIssuedAt) ? currentIssuedAt : issuedAtFor(input.issueDate);
+  const { snapshot, course } = await buildSnapshot(
+    issue.enrollment_id as string,
+    issuedAt,
+    issue.verification_code as string,
+    cleanName(input.name),
+  );
+  if (snapshot.issue.certificateNo !== issue.certificate_no) throw new Error("The certificate number cannot change");
+
+  const nextVersion = (issue.current_version as number) + 1;
+  const uploaded: string[] = [];
+  try {
+    // The random part keeps two people regenerating at once from sharing files.
+    const folder = `${issue.id}/v${nextVersion}-${randomBytes(4).toString("hex")}`;
+    const { templateIds, files } = await createDocuments(snapshot, course, folder, uploaded);
+    const { data: version, error: recordError } = await supabase.rpc("cert_record_reissue", {
+      p_issue_id: issue.id,
+      p_expected_version: issue.current_version,
+      p_issued_at: issuedAt,
+      p_snapshot: snapshot,
+      p_template_ids: templateIds,
+      p_files: files,
+      p_note: input.note?.trim().slice(0, 500) || null,
+    });
+    if (recordError) throw new Error(recordError.message);
+    return { version: version as number };
+  } catch (cause) {
+    if (uploaded.length > 0) await createAdminClient().storage.from(CERTIFICATES_BUCKET).remove(uploaded);
+    throw cause;
+  }
+}
+
 export interface IssuedFile {
   id: string;
   kind: string;
@@ -260,34 +364,61 @@ export interface IssuedFile {
   url: string;
 }
 
-/** Short-lived download links for an issue's current files (RLS checks access). */
-export async function issuedFileLinks(issueId: string): Promise<IssuedFile[]> {
+export interface IssuedVersion {
+  version: number;
+  createdAt: string;
+  note: string | null;
+  name: string;
+  issueDate: string;
+  files: IssuedFile[];
+}
+
+/** Every version of a certificate, newest first, with short-lived links (RLS checks access). */
+export async function issuedVersions(issueId: string): Promise<{ current: number; versions: IssuedVersion[] }> {
   const supabase = await createClient();
-  const { data: issue, error } = await supabase
+  const { data, error } = await supabase
     .from("cert_issues")
-    .select("id, current_version, cert_issue_versions(id, version, cert_issue_files(id, kind, format, file_name, storage_path))")
+    .select(
+      `id, current_version, issued_at, cert_issue_versions(version, created_at, note,
+         name:snapshot->>name_on_certificate, issuedAt:snapshot->issue->>issuedAt,
+         cert_issue_files(id, kind, format, file_name, storage_path))`,
+    )
     .eq("id", issueId)
     .maybeSingle();
-  if (error || !issue) throw new Error(error?.message || "Certificate not found");
+  if (error || !data) throw new Error(error?.message || "Certificate not found");
 
-  type Version = {
-    id: string;
-    version: number;
-    cert_issue_files: { id: string; kind: string; format: string; file_name: string; storage_path: string }[];
+  const issue = data as unknown as {
+    current_version: number;
+    issued_at: string;
+    cert_issue_versions: {
+      version: number;
+      created_at: string;
+      note: string | null;
+      name: string | null;
+      issuedAt: string | null;
+      cert_issue_files: { id: string; kind: string; format: string; file_name: string; storage_path: string }[];
+    }[];
   };
-  const row = issue as unknown as { current_version: number; cert_issue_versions: Version[] };
-  const version = row.cert_issue_versions.find((v) => v.version === row.current_version);
-  if (!version) return [];
-
-  const admin = createAdminClient();
-  const links: IssuedFile[] = [];
-  for (const file of version.cert_issue_files) {
-    const { data } = await admin.storage
-      .from(CERTIFICATES_BUCKET)
-      .createSignedUrl(file.storage_path, 300, { download: file.file_name });
-    if (data?.signedUrl) {
-      links.push({ id: file.id, kind: file.kind, format: file.format, file_name: file.file_name, url: data.signedUrl });
-    }
-  }
-  return links.sort((a, b) => a.kind.localeCompare(b.kind) || a.format.localeCompare(b.format));
+  const storage = createAdminClient().storage.from(CERTIFICATES_BUCKET);
+  const versions = await Promise.all(
+    issue.cert_issue_versions.map(async (v) => {
+      const files = await Promise.all(
+        v.cert_issue_files.map(async ({ storage_path, ...file }) => {
+          const signed = await storage.createSignedUrl(storage_path, 300, { download: file.file_name });
+          return signed.data?.signedUrl ? { ...file, url: signed.data.signedUrl } : null;
+        }),
+      );
+      return {
+        version: v.version,
+        createdAt: v.created_at,
+        note: v.note,
+        name: v.name ?? "",
+        issueDate: singaporeDate(v.issuedAt ?? issue.issued_at),
+        files: files
+          .filter((f) => f !== null)
+          .sort((a, b) => a.kind.localeCompare(b.kind) || b.format.localeCompare(a.format)),
+      };
+    }),
+  );
+  return { current: issue.current_version, versions: versions.sort((a, b) => b.version - a.version) };
 }

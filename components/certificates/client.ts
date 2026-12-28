@@ -41,6 +41,7 @@ export interface RosterRow {
   locked_certificate_no: string | null;
   certificate_seq: number | null;
   full_name: string;
+  name_on_certificate: string | null;
   print_id_type: string;
   printed_id: string | null;
   subject_count: number;
@@ -50,6 +51,23 @@ export interface RosterRow {
   issued_certificate_no: string | null;
   issue_status: "issued" | "revoked" | null;
   issued_at: string | null;
+}
+
+export interface IssuedFile {
+  id: string;
+  kind: string;
+  format: string;
+  file_name: string;
+  url: string;
+}
+
+export interface IssuedVersion {
+  version: number;
+  createdAt: string;
+  note: string | null;
+  name: string;
+  issueDate: string;
+  files: IssuedFile[];
 }
 
 export interface GradeSheet {

@@ -370,18 +370,18 @@ function CoursePicker({
           variant="outline"
           role="combobox"
           aria-expanded={open}
-          className="w-full justify-between font-normal"
+          className="h-auto min-h-9 w-full justify-between whitespace-normal px-3 text-left font-normal"
         >
-          <span className="truncate">
+          <span className="min-w-0 flex-1 break-words">
             {selected ? (
               <>
-                <span className="font-mono text-xs text-muted-foreground">{selected.code}</span> {selected.title}
+                <span className="mr-1 font-mono text-xs text-muted-foreground">{selected.code}</span> {selected.title}
               </>
             ) : (
               <span className="text-muted-foreground">Search courses…</span>
             )}
           </span>
-          <ChevronsUpDown className="ml-2 h-4 w-4 shrink-0 opacity-50" />
+          <ChevronsUpDown className="h-4 w-4 shrink-0 opacity-50" />
         </Button>
       </PopoverTrigger>
       <PopoverContent className="w-[var(--radix-popover-trigger-width)] p-0" align="start">
@@ -394,14 +394,15 @@ function CoursePicker({
                 <CommandItem
                   key={c.id}
                   value={`${c.code} ${c.title}`}
+                  className="items-start"
                   onSelect={() => {
                     onChange(c.id);
                     setOpen(false);
                   }}
                 >
-                  <Check className={cn("mr-2 h-4 w-4", c.id === value ? "opacity-100" : "opacity-0")} />
-                  <span className="mr-2 font-mono text-xs text-muted-foreground">{c.code}</span>
-                  <span className="truncate">{c.title}</span>
+                  <Check className={cn("mr-2 mt-0.5 h-4 w-4 shrink-0", c.id === value ? "opacity-100" : "opacity-0")} />
+                  <span className="mr-2 shrink-0 font-mono text-xs leading-5 text-muted-foreground">{c.code}</span>
+                  <span className="min-w-0 flex-1 break-words">{c.title}</span>
                 </CommandItem>
               ))}
             </CommandGroup>
@@ -471,14 +472,14 @@ function NewBatchDialog({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="sm:max-w-lg">
+      <DialogContent className="grid-cols-[minmax(0,1fr)] sm:max-w-lg">
         <DialogHeader>
           <DialogTitle>New batch</DialogTitle>
           <DialogDescription>Students are added after the batch is created.</DialogDescription>
         </DialogHeader>
         <form
           id="new-batch"
-          className="grid gap-4"
+          className="grid min-w-0 grid-cols-[minmax(0,1fr)] gap-4"
           onSubmit={(event) => {
             event.preventDefault();
             create.mutate();
@@ -499,7 +500,7 @@ function NewBatchDialog({
               required
               aria-describedby="batch-code-help"
             />
-            <p id="batch-code-help" className="text-xs text-muted-foreground">
+            <p id="batch-code-help" className="break-words text-xs text-muted-foreground">
               {example ? (
                 <>
                   First certificate number will be <span className="font-mono text-foreground">{example}</span>. The batch
@@ -521,7 +522,7 @@ function NewBatchDialog({
               placeholder={course ? `${course.code}-${code || "40"} · Jan 2026 intake` : "Jan 2026 intake"}
             />
           </div>
-          <div className="grid grid-cols-2 gap-3">
+          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 sm:gap-3">
             <div className="grid gap-1.5">
               <Label htmlFor="batch-start">Course start date</Label>
               <Input id="batch-start" type="date" value={startDate} onChange={(e) => setStartDate(e.target.value)} required />
@@ -546,7 +547,7 @@ function NewBatchDialog({
             </p>
           ) : null}
         </form>
-        <DialogFooter>
+        <DialogFooter className="gap-2 sm:gap-0">
           <Button variant="outline" onClick={() => onOpenChange(false)}>
             Cancel
           </Button>
