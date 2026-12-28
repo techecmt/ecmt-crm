@@ -44,3 +44,15 @@ next-env.d.ts
 # commercially licensed certificate fonts (needed locally to build services/pdf-renderer)
 /services/pdf-renderer/fonts/TrajanPro-*
 /services/pdf-renderer/fonts/Autograf.ttf
+
+# certificate templates, samples and previews: these hold student IDs,
+# signatures and certificate designs, so keep them in private storage only
+/services/pdf-renderer/*_cert_temp_docx/
+/services/pdf-renderer/**/*.pdf
+/services/pdf-renderer/**/*.doc
+/services/pdf-renderer/**/*.docx
+/services/pdf-renderer/**/*.dotx
+
+# local tool settings and temporary files
+/.cursor/
+/supabase/.temp/
