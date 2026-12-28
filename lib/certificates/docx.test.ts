@@ -62,3 +62,25 @@ test("refuses to produce a document with a blank field", () => {
 test("rejects files that are not .docx", () => {
   assert.throws(() => listPlaceholders(new TextEncoder().encode("hello")), /not a valid Word document/);
 });
+
+test("prints values longer than their limit in a smaller size", () => {
+  const zip = new PizZip(sampleDocx());
+  const run = (text: string) => `<w:p><w:r><w:rPr><w:sz w:val="40"/><w:szCs w:val="40"/></w:rPr><w:t>${text}</w:t></w:r></w:p>`;
+  zip.file(
+    "word/document.xml",
+    `<?xml version="1.0" encoding="UTF-8"?><w:document ${W}><w:body>${run("{{courseSubject}}")}${run("{{studentName}}")}</w:body></w:document>`,
+  );
+  const template = zip.generate({ type: "uint8array" });
+  const data = { courseSubject: "x".repeat(50), studentName: "Tan Mei Ling" };
+  const xml = documentXml(fillDocx(template, data, { courseSubject: 40, studentName: 30 }));
+  assert.match(xml, /<w:sz w:val="32"\/><w:szCs w:val="32"\/><\/w:rPr><w:t[^>]*>x{50}</);
+  assert.match(xml, /<w:sz w:val="40"\/><w:szCs w:val="40"\/><\/w:rPr><w:t[^>]*>Tan Mei Ling</);
+});
+
+test("keeps E-Learning on one line and leaves certificate numbers alone", () => {
+  const xml = documentXml(
+    fillDocx(sampleDocx(), { studentName: "Business (E-Learning)", certificateNo: "DBA-EL-40-E-1" }),
+  );
+  assert.match(xml, /Business \(E<\/w:t><w:noBreakHyphen\/><w:t xml:space="preserve">Learning\)<\/w:t>/);
+  assert.match(xml, /No\. DBA-EL-40-E-1/);
+});

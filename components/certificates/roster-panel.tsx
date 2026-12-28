@@ -39,6 +39,14 @@ import { IssuedBadge, ResultBadge } from "@/components/certificates/status";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
+import {
   DropdownMenu,
   DropdownMenuContent,
   DropdownMenuItem,
@@ -47,8 +55,10 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
+import { singaporeDate } from "@/lib/certificates/template-data";
 import { cn } from "@/lib/utils";
 
 type Filter = "all" | "pending" | "ready" | "issued" | "fail";
@@ -73,6 +83,8 @@ export function RosterPanel({
   const [filter, setFilter] = React.useState<Filter>("all");
   const [search, setSearch] = React.useState("");
   const [selected, setSelected] = React.useState<Set<string>>(new Set());
+  /** Students waiting for an issue date in the generate dialog. */
+  const [generateFor, setGenerateFor] = React.useState<string[] | null>(null);
   const rosterKey = ["certificates", "roster", batch.id];
 
   const roster = useQuery({
@@ -85,10 +97,10 @@ export function RosterPanel({
   };
 
   const issue = useMutation({
-    mutationFn: (enrollmentIds: string[]) =>
+    mutationFn: (input: { enrollmentIds: string[]; issueDate: string }) =>
       api<{ results: IssueResult[] }>("/api/certificates/issue", {
         method: "POST",
-        body: JSON.stringify({ enrollmentIds }),
+        body: JSON.stringify(input),
       }),
     onSuccess: ({ results }) => {
       const done = results.filter((r) => r.ok);
@@ -97,6 +109,7 @@ export function RosterPanel({
       for (const r of failed.slice(0, 3)) toast.error(r.error || "Could not generate", { duration: 10_000 });
       if (failed.length > 3) toast.error(`${failed.length - 3} more could not be generated`);
       setSelected(new Set());
+      setGenerateFor(null);
       refresh();
     },
     onError: (error: Error) => toast.error(error.message),
@@ -204,7 +217,7 @@ export function RosterPanel({
               </Button>
             ) : null}
             {canIssue ? (
-              <Button disabled={generateIds.length === 0 || issue.isPending} onClick={() => issue.mutate(generateIds)}>
+              <Button disabled={generateIds.length === 0 || issue.isPending} onClick={() => setGenerateFor(generateIds)}>
                 <FileCheck2 className="mr-2 h-4 w-4" />
                 {issue.isPending
                   ? "Generating…"
@@ -399,7 +412,7 @@ export function RosterPanel({
                             size="sm"
                             variant="outline"
                             disabled={issue.isPending}
-                            onClick={() => issue.mutate([row.enrollment_id])}
+                            onClick={() => setGenerateFor([row.enrollment_id])}
                           >
                             Generate
                           </Button>
@@ -422,6 +435,16 @@ export function RosterPanel({
       )}
 
       <AddStudentsDialog batch={batch} course={course as Course} open={addOpen} onOpenChange={setAddOpen} onAdded={refresh} />
+      {generateFor ? (
+        <GenerateDialog
+          count={generateFor.length}
+          graded={course.is_graded}
+          endDate={batch.end_date}
+          pending={issue.isPending}
+          onCancel={() => setGenerateFor(null)}
+          onGenerate={(issueDate) => issue.mutate({ enrollmentIds: generateFor, issueDate })}
+        />
+      ) : null}
       <GradeSheetPanel
         enrollment={gradeFor}
         canEdit={canGrade}
@@ -439,6 +462,71 @@ export function RosterPanel({
         />
       ) : null}
     </div>
+  );
+}
+
+function GenerateDialog({
+  count,
+  graded,
+  endDate,
+  pending,
+  onCancel,
+  onGenerate,
+}: {
+  count: number;
+  graded: boolean;
+  endDate: string | null;
+  pending: boolean;
+  onCancel: () => void;
+  onGenerate: (issueDate: string) => void;
+}) {
+  const [issueDate, setIssueDate] = React.useState(() => singaporeDate(new Date().toISOString()));
+  const beforeEnd = Boolean(issueDate && endDate && issueDate < endDate.slice(0, 10));
+  return (
+    <Dialog open onOpenChange={(open) => !open && !pending && onCancel()}>
+      <DialogContent>
+        <DialogHeader>
+          <DialogTitle>
+            Generate {count} certificate{count === 1 ? "" : "s"}
+          </DialogTitle>
+          <DialogDescription>
+            The issue date is printed on the certificate{graded ? " and mark sheet" : ""}. It cannot be changed after
+            generating.
+          </DialogDescription>
+        </DialogHeader>
+        <form
+          id="generate-certificates"
+          className="grid gap-2"
+          onSubmit={(event) => {
+            event.preventDefault();
+            if (issueDate && !pending) onGenerate(issueDate);
+          }}
+        >
+          <Label htmlFor="issue-date">Issue date</Label>
+          <Input
+            id="issue-date"
+            type="date"
+            required
+            value={issueDate}
+            disabled={pending}
+            onChange={(e) => setIssueDate(e.target.value)}
+          />
+          {beforeEnd ? (
+            <p className="text-sm text-amber-700 dark:text-amber-400">
+              This is before the course ends ({formatDay(endDate)}).
+            </p>
+          ) : null}
+        </form>
+        <DialogFooter>
+          <Button variant="outline" onClick={onCancel} disabled={pending}>
+            Cancel
+          </Button>
+          <Button type="submit" form="generate-certificates" disabled={!issueDate || pending}>
+            {pending ? "Generating…" : "Generate"}
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
   );
 }
 

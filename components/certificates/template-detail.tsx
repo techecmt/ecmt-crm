@@ -381,6 +381,14 @@ function DetailsForm({
   );
 }
 
+/** "upper fit:40" -> "UPPER CASE, shrink past 40 letters" */
+function textFormatLabel(format: string): string {
+  const fit = /fit:(\d+)/i.exec(format)?.[1];
+  const letterCase = /^upper/i.test(format) ? "UPPER CASE, " : /^lower/i.test(format) ? "lower case, " : "";
+  const label = fit ? `${letterCase}shrink past ${fit} letters` : format;
+  return label.charAt(0).toUpperCase() + label.slice(1);
+}
+
 function emptyField(name: string): TemplateField {
   return { placeholder: `{{${name}}}`, field_type: "text", source_key: null, format: null, static_value: null, subject_index: null };
 }
@@ -549,6 +557,9 @@ function FieldsEditor({
                           <SelectItem value={NO_FORMAT}>As entered</SelectItem>
                           <SelectItem value="upper">UPPER CASE</SelectItem>
                           <SelectItem value="lower">lower case</SelectItem>
+                          {field.format && !["upper", "lower"].includes(field.format) ? (
+                            <SelectItem value={field.format}>{textFormatLabel(field.format)}</SelectItem>
+                          ) : null}
                         </SelectContent>
                       </Select>
                     ) : (
