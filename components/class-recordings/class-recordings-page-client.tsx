@@ -28,8 +28,22 @@ import {
 import { toast } from "sonner";
 
 import { formatDay, formatSize, sortByName } from "@/components/class-recordings/format";
-import { UPLOAD_CHUNK_BYTES } from "@/lib/recordings/upload";
-import { blobZipSource, listRecordingZip, recordingZipFile } from "@/lib/recordings/zip";
+import {
+  isAbortError,
+  recordingZipFile,
+  sendRecording,
+  sendRecordingZip,
+} from "@/components/class-recordings/upload-client";
+import {
+  UploadDropOverlay,
+  UploadPanel,
+  type UploadItem,
+} from "@/components/class-recordings/upload-panel";
+import {
+  friendlyUploadError,
+  isUploadActive,
+  validateRecordingUpload,
+} from "@/lib/recordings/upload-progress";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
@@ -119,13 +133,27 @@ export function ClassRecordingsPageClient({
     id?: string;
     value: string;
   } | null>(null);
-  const [moveId, setMoveId] = React.useState<string | null>(null);
+  const [moveIds, setMoveIds] = React.useState<string[] | null>(null);
   const [shareNode, setShareNode] = React.useState<Node | null>(null);
-  const [deleteNode, setDeleteNode] = React.useState<Node | null>(null);
+  const [deleteNodes, setDeleteNodes] = React.useState<Node[] | null>(null);
+  const [selectedIds, setSelectedIds] = React.useState<Set<string>>(new Set());
+  const [bulkBusy, setBulkBusy] = React.useState(false);
+  const lastSelectedIdRef = React.useRef<string | null>(null);
+  const lastDeleteNodesRef = React.useRef<Node[]>([]);
+  if (deleteNodes) lastDeleteNodesRef.current = deleteNodes;
+  const deletePreview = deleteNodes ?? lastDeleteNodesRef.current;
   const fileInputRef = React.useRef<HTMLInputElement>(null);
-  const [uploads, setUploads] = React.useState<
-    Array<{ id: string; name: string; progress: number; error: string | null }>
-  >([]);
+  const [uploads, setUploads] = React.useState<UploadItem[]>([]);
+  const [dragging, setDragging] = React.useState(false);
+  const dragCountRef = React.useRef(0);
+  const uploadFilesRef = React.useRef(new Map<string, File>());
+  const uploadQueueRef = React.useRef<Array<{ id: string; file: File; parentId: string | null }>>([]);
+  const uploadAbortRef = React.useRef<AbortController | null>(null);
+  const uploadPumpingRef = React.useRef(false);
+  const uploadCancelRef = React.useRef(false);
+  const uploadSpeedRef = React.useRef(new Map<string, { at: number; bytes: number; speed: number | null }>());
+  const folderIdRef = React.useRef<string | null>(null);
+  const destinationRef = React.useRef("All courses");
 
   const load = React.useCallback(async () => {
     const res = await fetch("/api/class-recordings");
@@ -192,41 +220,241 @@ export function ClassRecordingsPageClient({
     syncFolderUrl(id, "push");
   }
 
-  async function uploadFiles(list: File[] | FileList | null) {
-    if (!list || list.length === 0) return;
+  const destinationLabel = folderId ? folderPath(all, folderId) || "All courses" : "All courses";
+  folderIdRef.current = folderId;
+  destinationRef.current = destinationLabel;
+
+  function patchUpload(id: string, patch: Partial<UploadItem>) {
+    setUploads((current) => current.map((item) => (item.id === id ? { ...item, ...patch } : item)));
+  }
+
+  function noteUploadSpeed(id: string, bytesSent: number): number | null {
+    const now = Date.now();
+    const previous = uploadSpeedRef.current.get(id);
+    if (!previous) {
+      uploadSpeedRef.current.set(id, { at: now, bytes: bytesSent, speed: null });
+      return null;
+    }
+    const elapsed = (now - previous.at) / 1000;
+    if (elapsed < 0.3) return previous.speed;
+    const instant = Math.max(0, bytesSent - previous.bytes) / elapsed;
+    const speed = previous.speed == null ? instant : previous.speed * 0.65 + instant * 0.35;
+    uploadSpeedRef.current.set(id, { at: now, bytes: bytesSent, speed });
+    return speed;
+  }
+
+  function enqueueUploads(list: File[] | FileList | null) {
+    if (!list || list.length === 0 || !canManageAccess) return;
     const files = [...list];
-    let saved = 0;
+    const parentId = folderIdRef.current;
+    const destination = destinationRef.current;
+    const next: UploadItem[] = [];
     for (const file of files) {
       const id = crypto.randomUUID();
-      setUploads((current) => [...current, { id, name: file.name, progress: 0, error: null }]);
-      try {
-        if (recordingZipFile(file.name)) {
-          saved += await sendRecordingZip(file, folderId, (name, progress) => {
-            setUploads((current) =>
-              current.map((item) => (item.id === id ? { ...item, name, progress } : item)),
+      const problem = validateRecordingUpload(file);
+      uploadFilesRef.current.set(id, file);
+      next.push({
+        id,
+        name: file.name,
+        size: file.size,
+        kind: recordingZipFile(file.name) ? "zip" : "mp4",
+        parentId,
+        destination,
+        stage: problem ? "error" : "queued",
+        bytesSent: 0,
+        bytesTotal: file.size,
+        detail: problem ? null : `Saving to ${destination}`,
+        error: problem,
+        retryable: false,
+        speedBps: null,
+      });
+      if (!problem) uploadQueueRef.current.push({ id, file, parentId });
+    }
+    setUploads((current) => [...current, ...next]);
+    void pumpUploads();
+  }
+
+  async function pumpUploads() {
+    if (uploadPumpingRef.current) return;
+    uploadPumpingRef.current = true;
+    uploadCancelRef.current = false;
+    let saved = 0;
+    try {
+      while (uploadQueueRef.current.length > 0) {
+        if (uploadCancelRef.current) break;
+        const job = uploadQueueRef.current.shift();
+        if (!job) break;
+        const controller = new AbortController();
+        uploadAbortRef.current = controller;
+        patchUpload(job.id, {
+          stage: "checking",
+          detail: "Checking the file",
+          error: null,
+          retryable: false,
+          speedBps: null,
+        });
+        try {
+          if (recordingZipFile(job.file.name)) {
+            const result = await sendRecordingZip(
+              job.file,
+              job.parentId,
+              (tick) => {
+                patchUpload(job.id, {
+                  stage: tick.stage,
+                  bytesSent: tick.bytesSent,
+                  bytesTotal: tick.bytesTotal,
+                  detail: tick.detail,
+                  speedBps: noteUploadSpeed(job.id, tick.bytesSent),
+                });
+              },
+              controller.signal,
             );
-          });
-        } else {
-          await sendRecording(file, folderId, (progress) => {
+            saved += result.saved;
+            if (result.skipped > 0) {
+              toast.message(
+                result.skipped === 1
+                  ? "Skipped 1 file in the zip that is not an MP4"
+                  : `Skipped ${result.skipped} files in the zip that are not MP4s`,
+              );
+            }
             setUploads((current) =>
-              current.map((item) => (item.id === id ? { ...item, progress } : item)),
+              current.map((item) =>
+                item.id === job.id
+                  ? {
+                      ...item,
+                      stage: "done",
+                      bytesSent: item.bytesTotal,
+                      detail:
+                        result.saved === 1
+                          ? "1 recording saved"
+                          : `${result.saved} recordings saved`,
+                      speedBps: null,
+                    }
+                  : item,
+              ),
             );
-          });
-          saved += 1;
+          } else {
+            await sendRecording(
+              job.file,
+              job.parentId,
+              (tick) => {
+                patchUpload(job.id, {
+                  stage: tick.stage,
+                  bytesSent: tick.bytesSent,
+                  bytesTotal: tick.bytesTotal,
+                  detail: tick.detail,
+                  speedBps: noteUploadSpeed(job.id, tick.bytesSent),
+                });
+              },
+              controller.signal,
+            );
+            saved += 1;
+            patchUpload(job.id, {
+              stage: "done",
+              bytesSent: job.file.size,
+              bytesTotal: job.file.size,
+              detail: "Saved to the library",
+              speedBps: null,
+            });
+          }
+        } catch (error) {
+          if (isAbortError(error) || uploadCancelRef.current) {
+            patchUpload(job.id, {
+              stage: "cancelled",
+              detail: "Upload cancelled",
+              error: null,
+              retryable: true,
+              speedBps: null,
+            });
+          } else {
+            const message = friendlyUploadError(
+              error instanceof Error ? error.message : "Could not upload the file",
+            );
+            patchUpload(job.id, {
+              stage: "error",
+              detail: null,
+              error: message,
+              retryable: true,
+              speedBps: null,
+            });
+          }
         }
-        setUploads((current) => current.filter((item) => item.id !== id));
-      } catch (error) {
-        const message = error instanceof Error ? error.message : "Could not upload the file";
+      }
+    } finally {
+      uploadAbortRef.current = null;
+      uploadPumpingRef.current = false;
+      if (uploadCancelRef.current) {
         setUploads((current) =>
-          current.map((item) => (item.id === id ? { ...item, error: message } : item)),
+          current.map((item) =>
+            item.stage === "queued"
+              ? { ...item, stage: "cancelled", detail: "Upload cancelled", retryable: true, speedBps: null }
+              : item,
+          ),
         );
       }
-    }
-    if (saved > 0) {
-      toast.success(saved === 1 ? "Recording uploaded" : `${saved} recordings uploaded`);
-      await load();
+      if (saved > 0) {
+        toast.success(saved === 1 ? "Recording uploaded" : `${saved} recordings uploaded`);
+        await load();
+      }
+      if (uploadQueueRef.current.length > 0 && !uploadCancelRef.current) void pumpUploads();
     }
   }
+
+  function cancelUploads() {
+    uploadCancelRef.current = true;
+    uploadQueueRef.current = [];
+    uploadAbortRef.current?.abort();
+    setUploads((current) =>
+      current.map((item) =>
+        item.stage === "queued"
+          ? { ...item, stage: "cancelled", detail: "Upload cancelled", retryable: true, speedBps: null }
+          : item,
+      ),
+    );
+  }
+
+  function retryUpload(id: string) {
+    const file = uploadFilesRef.current.get(id);
+    const item = uploads.find((row) => row.id === id);
+    if (!file || !item) return;
+    const problem = validateRecordingUpload(file);
+    if (problem) {
+      patchUpload(id, { stage: "error", error: problem, retryable: false });
+      return;
+    }
+    patchUpload(id, {
+      stage: "queued",
+      bytesSent: 0,
+      bytesTotal: file.size,
+      detail: `Saving to ${item.destination}`,
+      error: null,
+      retryable: false,
+      speedBps: null,
+    });
+    uploadQueueRef.current.push({ id, file, parentId: item.parentId });
+    void pumpUploads();
+  }
+
+  function dismissUpload(id: string) {
+    uploadFilesRef.current.delete(id);
+    uploadSpeedRef.current.delete(id);
+    setUploads((current) => current.filter((item) => item.id !== id));
+  }
+
+  function clearFinishedUploads() {
+    setUploads((current) => current.filter((item) => isUploadActive(item.stage)));
+  }
+
+  React.useEffect(() => {
+    const busy = uploads.some((item) => isUploadActive(item.stage));
+    if (!busy) return;
+    const warn = (event: BeforeUnloadEvent) => {
+      event.preventDefault();
+      event.returnValue = "";
+    };
+    window.addEventListener("beforeunload", warn);
+    return () => window.removeEventListener("beforeunload", warn);
+  }, [uploads]);
   const activeLinks = React.useMemo(() => {
     const map = new Map<string, LinkRow[]>();
     for (const link of links ?? []) {
@@ -255,6 +483,49 @@ export function ClassRecordingsPageClient({
 
   const crumbs = breadcrumb(all, folderId);
   const activeCount = (links ?? []).filter((link) => link.status === "active").length;
+  const selectedNodes = rows.filter((node) => selectedIds.has(node.id));
+  const allVisibleSelected = rows.length > 0 && rows.every((node) => selectedIds.has(node.id));
+  const someVisibleSelected = rows.some((node) => selectedIds.has(node.id));
+
+  React.useEffect(() => {
+    setSelectedIds(new Set());
+    lastSelectedIdRef.current = null;
+  }, [folderId, query]);
+
+  React.useEffect(() => {
+    setSelectedIds((current) => {
+      const live = new Set(all.map((node) => node.id));
+      const next = new Set([...current].filter((id) => live.has(id)));
+      return next.size === current.size ? current : next;
+    });
+  }, [all]);
+
+  function toggleSelected(id: string, shiftKey: boolean) {
+    setSelectedIds((current) => {
+      const next = new Set(current);
+      if (shiftKey && lastSelectedIdRef.current) {
+        const ids = rows.map((node) => node.id);
+        const start = ids.indexOf(lastSelectedIdRef.current);
+        const end = ids.indexOf(id);
+        if (start >= 0 && end >= 0) {
+          const [from, to] = start < end ? [start, end] : [end, start];
+          for (let index = from; index <= to; index += 1) next.add(ids[index]);
+          return next;
+        }
+      }
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+    lastSelectedIdRef.current = id;
+  }
+
+  function toggleSelectAll() {
+    setSelectedIds((current) => {
+      if (rows.length > 0 && rows.every((node) => current.has(node.id))) return new Set();
+      return new Set(rows.map((node) => node.id));
+    });
+  }
 
   function openNode(node: Node) {
     if (node.kind === "folder") openFolder(node.id);
@@ -278,6 +549,7 @@ export function ClassRecordingsPageClient({
       return;
     }
     toast.success(nameDialog.mode === "create" ? "Folder created" : "Renamed");
+    setSelectedIds(new Set());
     if (nameDialog.mode === "rename" && nameDialog.id && folderId) {
       const renamed = all.map((node) => (node.id === nameDialog.id ? { ...node, name } : node));
       if (breadcrumb(renamed, folderId).some((node) => node.id === nameDialog.id)) {
@@ -290,44 +562,72 @@ export function ClassRecordingsPageClient({
   }
 
   async function saveMove(parentId: string | null) {
-    if (!moveId) return;
-    const res = await fetch("/api/class-recordings/nodes", {
-      method: "PATCH",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ id: moveId, parentId }),
-    });
-    const body = (await res.json()) as { error?: string };
-    if (!res.ok) {
-      toast.error(body.error || "Could not move the item");
-      return;
+    if (!moveIds || moveIds.length === 0) return;
+    setBulkBusy(true);
+    let moved = 0;
+    let firstError: string | null = null;
+    try {
+      for (const id of moveIds) {
+        const res = await fetch("/api/class-recordings/nodes", {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ id, parentId }),
+        });
+        const body = (await res.json()) as { error?: string };
+        if (!res.ok) {
+          firstError = body.error || "Could not move the item";
+          break;
+        }
+        moved += 1;
+      }
+      if (moved > 0) {
+        toast.success(moved === 1 ? "Moved" : `${moved} items moved`);
+        if (folderId && moveIds.some((id) => breadcrumb(all, folderId).some((node) => node.id === id))) {
+          const movedNodes = all.map((node) => (moveIds.includes(node.id) ? { ...node, parentId } : node));
+          setPendingFolderId(folderId);
+          syncFolderUrl(folderId, "replace", movedNodes);
+        }
+        setSelectedIds(new Set());
+        await load();
+      }
+      if (firstError) toast.error(firstError);
+      else setMoveIds(null);
+    } finally {
+      setBulkBusy(false);
     }
-    toast.success("Moved");
-    if (folderId && breadcrumb(all, folderId).some((node) => node.id === moveId)) {
-      const moved = all.map((node) => (node.id === moveId ? { ...node, parentId } : node));
-      setPendingFolderId(folderId);
-      syncFolderUrl(folderId, "replace", moved);
-    }
-    setMoveId(null);
-    await load();
   }
 
   async function confirmDelete() {
-    if (!deleteNode) return;
-    const res = await fetch(`/api/class-recordings/nodes?id=${encodeURIComponent(deleteNode.id)}`, {
-      method: "DELETE",
-    });
-    const body = (await res.json()) as { error?: string };
-    if (!res.ok) {
-      toast.error(body.error || "Could not delete the item");
-      return;
+    if (!deleteNodes || deleteNodes.length === 0) return;
+    setBulkBusy(true);
+    let deleted = 0;
+    let firstError: string | null = null;
+    try {
+      for (const node of deleteNodes) {
+        const res = await fetch(`/api/class-recordings/nodes?id=${encodeURIComponent(node.id)}`, {
+          method: "DELETE",
+        });
+        const body = (await res.json()) as { error?: string };
+        if (!res.ok) {
+          firstError = body.error || "Could not delete the item";
+          break;
+        }
+        deleted += 1;
+      }
+      if (deleted > 0) {
+        toast.success(deleted === 1 ? "Deleted" : `${deleted} items deleted`);
+        if (folderId && deleteNodes.some((node) => breadcrumb(all, folderId).some((crumb) => crumb.id === node.id))) {
+          setPendingFolderId(deleteNodes[0]?.parentId ?? null);
+          syncFolderUrl(deleteNodes[0]?.parentId ?? null, "replace");
+        }
+        setSelectedIds(new Set());
+        await load();
+      }
+      if (firstError) toast.error(firstError);
+      else setDeleteNodes(null);
+    } finally {
+      setBulkBusy(false);
     }
-    toast.success("Deleted");
-    if (folderId && breadcrumb(all, folderId).some((node) => node.id === deleteNode.id)) {
-      setPendingFolderId(deleteNode.parentId);
-      syncFolderUrl(deleteNode.parentId, "replace");
-    }
-    setDeleteNode(null);
-    await load();
   }
 
   function toggleSort(key: Sort["key"]) {
@@ -350,21 +650,53 @@ export function ClassRecordingsPageClient({
       onShare={() => setShareNode(node)}
       onLinks={() => showLinks(node)}
       onRename={() => setNameDialog({ mode: "rename", id: node.id, value: node.name })}
-      onMove={() => setMoveId(node.id)}
-      onDelete={() => setDeleteNode(node)}
+      onMove={() => setMoveIds([node.id])}
+      onDelete={() => setDeleteNodes([node])}
     />
   );
 
-  const uploading = uploads.some((item) => !item.error);
+  const uploading = uploads.some((item) => isUploadActive(item.stage));
 
   return (
-    <div className="mx-auto flex w-full max-w-6xl flex-col gap-5 p-4 md:p-6">
+    <div
+      className="relative mx-auto flex w-full max-w-6xl flex-col gap-5 p-4 md:p-6"
+      onDragEnter={(event) => {
+        if (!canManageAccess || ![...event.dataTransfer.types].includes("Files")) return;
+        event.preventDefault();
+        dragCountRef.current += 1;
+        setDragging(true);
+      }}
+      onDragOver={(event) => {
+        if (!canManageAccess || ![...event.dataTransfer.types].includes("Files")) return;
+        event.preventDefault();
+        event.dataTransfer.dropEffect = "copy";
+      }}
+      onDragLeave={(event) => {
+        if (!canManageAccess) return;
+        event.preventDefault();
+        dragCountRef.current = Math.max(0, dragCountRef.current - 1);
+        if (dragCountRef.current === 0) setDragging(false);
+      }}
+      onDrop={(event) => {
+        if (!canManageAccess) return;
+        event.preventDefault();
+        dragCountRef.current = 0;
+        setDragging(false);
+        enqueueUploads(event.dataTransfer.files);
+      }}
+    >
+      {dragging ? <UploadDropOverlay destination={destinationLabel} /> : null}
       <div className="flex flex-wrap items-end justify-between gap-3">
         <div>
           <h1 className="text-2xl font-semibold tracking-tight">Class recordings</h1>
           <p className="mt-1 max-w-2xl text-sm text-muted-foreground">
             Course folders sorted by class date. Play a recording here, or share it with a link that expires.
           </p>
+          {canManageAccess ? (
+            <p className="mt-1 max-w-2xl text-sm text-muted-foreground">
+              Upload an MP4 or a zip folder into the folder you have open, or drop the files on this page.
+            </p>
+          ) : null}
         </div>
         <div className="flex flex-wrap gap-2">
             <Button variant="outline" size="sm" onClick={() => showLinks(null)}>
@@ -382,9 +714,9 @@ export function ClassRecordingsPageClient({
                   <Users className="mr-2 h-4 w-4" />
                   Folder access
                 </Button>
-                <Button size="sm" variant="outline" onClick={() => fileInputRef.current?.click()} disabled={uploading}>
+                <Button size="sm" variant="outline" onClick={() => fileInputRef.current?.click()}>
                   <Upload className="mr-2 h-4 w-4" />
-                  {uploading ? "Uploading…" : "Upload"}
+                  {uploading ? "Add files" : "Upload"}
                 </Button>
                 <Button size="sm" onClick={() => setNameDialog({ mode: "create", value: "" })}>
                   <FolderPlus className="mr-2 h-4 w-4" />
@@ -401,36 +733,19 @@ export function ClassRecordingsPageClient({
         </p>
       ) : null}
 
-      {uploads.length > 0 ? (
-        <ul className="flex flex-col gap-2">
-          {uploads.map((item) => (
-            <li key={item.id} className="rounded-md border px-3 py-2 text-sm">
-              <div className="flex items-center justify-between gap-3">
-                <span className="min-w-0 truncate">{item.name}</span>
-                {item.error ? (
-                  <button
-                    type="button"
-                    className="shrink-0 text-muted-foreground hover:text-foreground"
-                    aria-label={`Dismiss ${item.name}`}
-                    onClick={() => setUploads((current) => current.filter((row) => row.id !== item.id))}
-                  >
-                    <X className="h-4 w-4" />
-                  </button>
-                ) : (
-                  <span className="shrink-0 tabular-nums text-muted-foreground">{item.progress}%</span>
-                )}
-              </div>
-              {item.error ? (
-                <p className="mt-1 text-destructive">{item.error}</p>
-              ) : (
-                <div className="mt-2 h-1 overflow-hidden rounded-full bg-muted">
-                  <div className="h-full bg-primary" style={{ width: `${item.progress}%` }} />
-                </div>
-              )}
-            </li>
-          ))}
-        </ul>
-      ) : null}
+      <UploadPanel
+        items={uploads}
+        destination={
+          uploads.find((item) => isUploadActive(item.stage))?.destination ??
+          uploads[0]?.destination ??
+          destinationLabel
+        }
+        onAddMore={() => fileInputRef.current?.click()}
+        onCancel={cancelUploads}
+        onRetry={retryUpload}
+        onDismiss={dismissUpload}
+        onClearFinished={clearFinishedUploads}
+      />
 
       <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
         <nav aria-label="Folder path" className="flex min-h-9 min-w-0 flex-wrap items-center gap-0.5 text-sm">
@@ -496,12 +811,12 @@ export function ClassRecordingsPageClient({
             {searching
               ? `Nothing matches “${query.trim()}”. Try part of a course code or a date.`
               : canManageAccess
-                ? "This folder is empty. Upload an MP4 or a zip folder, or create a folder."
+                ? "This folder is empty. Drop an MP4 or a zip folder here, or use Upload."
                 : "This folder is empty. New class recordings appear here after Zoom finishes processing them."}
           </p>
           {!searching && canManageAccess ? (
             <div className="flex flex-wrap justify-center gap-2">
-              <Button variant="outline" size="sm" onClick={() => fileInputRef.current?.click()} disabled={uploading}>
+              <Button variant="outline" size="sm" onClick={() => fileInputRef.current?.click()}>
                 <Upload className="mr-2 h-4 w-4" />
                 Upload
               </Button>
@@ -513,10 +828,68 @@ export function ClassRecordingsPageClient({
           ) : null}
         </div>
       ) : (
+        <div className="flex flex-col gap-3">
+          {canManageAccess && selectedNodes.length > 0 ? (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border bg-card px-3 py-2">
+              <p className="text-sm font-medium" role="status" aria-live="polite">
+                {selectedNodes.length} selected
+              </p>
+              <div className="flex flex-wrap gap-2">
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  disabled={selectedNodes.length !== 1 || bulkBusy}
+                  title={selectedNodes.length === 1 ? "Rename the selected item" : "Select one item to rename"}
+                  onClick={() => {
+                    const node = selectedNodes[0];
+                    if (node) setNameDialog({ mode: "rename", id: node.id, value: node.name });
+                  }}
+                >
+                  <Pencil className="h-4 w-4" />
+                  Rename
+                </Button>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  disabled={bulkBusy}
+                  onClick={() => setMoveIds(selectedNodes.map((node) => node.id))}
+                >
+                  <FolderInput className="h-4 w-4" />
+                  Move
+                </Button>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  disabled={bulkBusy}
+                  onClick={() => setDeleteNodes(selectedNodes)}
+                >
+                  <Trash2 className="h-4 w-4" />
+                  Delete
+                </Button>
+                <Button type="button" variant="ghost" size="sm" onClick={() => setSelectedIds(new Set())}>
+                  Clear
+                </Button>
+              </div>
+            </div>
+          ) : null}
         <div className="overflow-hidden rounded-lg border bg-card">
           <Table>
             <TableHeader>
               <TableRow className="hover:bg-transparent">
+                {canManageAccess ? (
+                  <TableHead className="w-12 pr-0">
+                    <div className="flex h-10 w-10 items-center justify-center">
+                      <Checkbox
+                        checked={allVisibleSelected ? true : someVisibleSelected ? "indeterminate" : false}
+                        onCheckedChange={() => toggleSelectAll()}
+                        aria-label={allVisibleSelected ? "Clear selection" : "Select all items in this folder"}
+                      />
+                    </div>
+                  </TableHead>
+                ) : null}
                 <TableHead>
                   <SortButton label="Name" active={sort.key === "name"} dir={sort.dir} onClick={() => toggleSort("name")} />
                 </TableHead>
@@ -536,9 +909,30 @@ export function ClassRecordingsPageClient({
                 return (
                   <TableRow
                     key={node.id}
-                    className="group cursor-pointer"
+                    className={cn("group cursor-pointer", selectedIds.has(node.id) && "bg-muted/60")}
+                    data-state={selectedIds.has(node.id) ? "selected" : undefined}
                     onClick={() => openNode(node)}
                   >
+                    {canManageAccess ? (
+                      <TableCell
+                        className="w-12 py-1 pr-0"
+                        onClick={(event) => event.stopPropagation()}
+                      >
+                        <div className="flex h-10 w-10 items-center justify-center">
+                          <Checkbox
+                            checked={selectedIds.has(node.id)}
+                            onCheckedChange={() => toggleSelected(node.id, false)}
+                            onClick={(event) => {
+                              if (event.shiftKey) {
+                                event.preventDefault();
+                                toggleSelected(node.id, true);
+                              }
+                            }}
+                            aria-label={`Select ${node.name}`}
+                          />
+                        </div>
+                      </TableCell>
+                    ) : null}
                     <TableCell className="py-2.5">
                       <div className="flex min-w-0 items-center gap-3">
                         <span
@@ -616,6 +1010,7 @@ export function ClassRecordingsPageClient({
             </TableBody>
           </Table>
         </div>
+        </div>
       )}
 
       <PlayerSheet
@@ -633,10 +1028,11 @@ export function ClassRecordingsPageClient({
         accept="video/mp4,.mp4,.zip,application/zip,application/x-zip-compressed"
         multiple
         className="hidden"
+        aria-label="Upload MP4 recordings or a zip folder"
         onChange={(event) => {
           const files = [...(event.target.files ?? [])];
           event.target.value = "";
-          void uploadFiles(files);
+          enqueueUploads(files);
         }}
       />
 
@@ -656,7 +1052,7 @@ export function ClassRecordingsPageClient({
             onChange={(event) =>
               setNameDialog((current) => (current ? { ...current, value: event.target.value } : current))
             }
-            placeholder="Folder name"
+            placeholder={nameDialog?.mode === "create" ? "Folder name" : "Name"}
             aria-label="Name"
             onKeyDown={(event) => {
               if (event.key === "Enter") void saveName();
@@ -673,24 +1069,44 @@ export function ClassRecordingsPageClient({
         </DialogContent>
       </Dialog>
 
-      <MoveDialog nodes={all} moveId={moveId} onClose={() => setMoveId(null)} onMove={saveMove} />
+      <MoveDialog
+        nodes={all}
+        moveIds={moveIds}
+        busy={bulkBusy}
+        onClose={() => setMoveIds(null)}
+        onMove={saveMove}
+      />
       <ShareDialog node={shareNode} onClose={() => setShareNode(null)} onCreated={() => void loadLinks()} />
 
-      <Dialog open={deleteNode !== null} onOpenChange={(open) => !open && setDeleteNode(null)}>
+      <Dialog open={deleteNodes !== null} onOpenChange={(open) => !open && !bulkBusy && setDeleteNodes(null)}>
         <DialogContent className="sm:max-w-md">
           <DialogHeader>
-            <DialogTitle>Delete {deleteNode?.name}?</DialogTitle>
+            <DialogTitle>
+              {deletePreview.length > 1
+                ? `Delete ${deletePreview.length} items?`
+                : `Delete ${deletePreview[0]?.name ?? "item"}?`}
+            </DialogTitle>
             <DialogDescription>
-              It disappears from Class recordings and its share links stop working. The video file stays in
-              storage.
+              {deletePreview.length > 1
+                ? "They disappear from Class recordings and their share links stop working. The video files stay in storage."
+                : "It disappears from Class recordings and its share links stop working. The video file stays in storage."}
             </DialogDescription>
           </DialogHeader>
+          {deletePreview.length > 1 ? (
+            <ul className="max-h-40 overflow-auto rounded-md border px-3 py-2 text-sm">
+              {deletePreview.map((node) => (
+                <li key={node.id} className="truncate py-0.5">
+                  {node.name}
+                </li>
+              ))}
+            </ul>
+          ) : null}
           <DialogFooter>
-            <Button variant="outline" onClick={() => setDeleteNode(null)}>
+            <Button variant="outline" onClick={() => setDeleteNodes(null)} disabled={bulkBusy}>
               Cancel
             </Button>
-            <Button variant="destructive" onClick={() => void confirmDelete()}>
-              Delete
+            <Button variant="destructive" onClick={() => void confirmDelete()} disabled={bulkBusy}>
+              {bulkBusy ? "Deleting…" : "Delete"}
             </Button>
           </DialogFooter>
         </DialogContent>
@@ -978,24 +1394,32 @@ function CopyLinkButton({ url, compact = false }: { url: string | null; compact?
 
 function MoveDialog({
   nodes,
-  moveId,
+  moveIds,
+  busy,
   onClose,
   onMove,
 }: {
   nodes: Node[];
-  moveId: string | null;
+  moveIds: string[] | null;
+  busy: boolean;
   onClose: () => void;
   onMove: (parentId: string | null) => Promise<void>;
 }) {
   const [parentId, setParentId] = React.useState(ROOT);
-  const moving = nodes.find((node) => node.id === moveId);
+  const lastMoveIdsRef = React.useRef<string[]>([]);
+  if (moveIds) lastMoveIdsRef.current = moveIds;
+  const activeIds = moveIds ?? lastMoveIdsRef.current;
+  const moving = activeIds
+    .map((id) => nodes.find((node) => node.id === id))
+    .filter((node): node is Node => !!node);
   React.useEffect(() => {
-    if (moving) setParentId(moving.parentId ?? ROOT);
-  }, [moving]);
+    const first = moveIds?.[0] ? nodes.find((node) => node.id === moveIds[0]) : undefined;
+    if (first) setParentId(first.parentId ?? ROOT);
+  }, [moveIds, nodes]);
   const blocked = new Set<string>();
-  if (moving) {
-    blocked.add(moving.id);
-    collectDescendants(nodes, moving.id, blocked);
+  for (const node of moving) {
+    blocked.add(node.id);
+    collectDescendants(nodes, node.id, blocked);
   }
   const destinations = nodes
     .filter((node) => node.kind === "folder" && !blocked.has(node.id))
@@ -1003,11 +1427,15 @@ function MoveDialog({
     .sort((a, b) => a.path.localeCompare(b.path, undefined, { numeric: true }));
 
   return (
-    <Dialog open={moveId !== null} onOpenChange={(open) => !open && onClose()}>
+    <Dialog open={moveIds !== null} onOpenChange={(open) => !open && !busy && onClose()}>
       <DialogContent className="sm:max-w-md">
         <DialogHeader>
-          <DialogTitle>Move {moving?.name}</DialogTitle>
-          <DialogDescription>Choose the folder it should go in.</DialogDescription>
+          <DialogTitle>
+            {moving.length > 1 ? `Move ${moving.length} items` : `Move ${moving[0]?.name ?? "item"}`}
+          </DialogTitle>
+          <DialogDescription>
+            {moving.length > 1 ? "Choose the folder they should go in." : "Choose the folder it should go in."}
+          </DialogDescription>
         </DialogHeader>
         <Select value={parentId} onValueChange={setParentId}>
           <SelectTrigger aria-label="Destination folder">
@@ -1023,10 +1451,12 @@ function MoveDialog({
           </SelectContent>
         </Select>
         <DialogFooter>
-          <Button variant="outline" onClick={onClose}>
+          <Button variant="outline" onClick={onClose} disabled={busy}>
             Cancel
           </Button>
-          <Button onClick={() => void onMove(parentId === ROOT ? null : parentId)}>Move here</Button>
+          <Button onClick={() => void onMove(parentId === ROOT ? null : parentId)} disabled={busy}>
+            {busy ? "Moving…" : "Move here"}
+          </Button>
         </DialogFooter>
       </DialogContent>
     </Dialog>
@@ -1793,114 +2223,4 @@ function daysFromNow(days: number): string {
   const date = new Date();
   date.setDate(date.getDate() + days);
   return date.toISOString().slice(0, 10);
-}
-
-async function sendRecording(
-  file: File,
-  parentId: string | null,
-  onProgress: (progress: number) => void,
-): Promise<void> {
-  const started = await fetch("/api/class-recordings/upload", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ parentId, fileName: file.name, size: file.size }),
-  });
-  const startBody = (await started.json().catch(() => ({}))) as {
-    sessionUrl?: string;
-    object?: string;
-    name?: string;
-    error?: string;
-  };
-  if (!started.ok || !startBody.sessionUrl || !startBody.object || !startBody.name) {
-    throw new Error(startBody.error || "Could not start the upload");
-  }
-  let offset = 0;
-  while (offset < file.size) {
-    const end = Math.min(offset + UPLOAD_CHUNK_BYTES, file.size);
-    const res = await fetch("/api/class-recordings/upload", {
-      method: "PUT",
-      headers: {
-        "content-range": `bytes ${offset}-${end - 1}/${file.size}`,
-        "x-upload-session": startBody.sessionUrl,
-      },
-      body: file.slice(offset, end),
-    });
-    const body = (await res.json().catch(() => ({}))) as { error?: string };
-    if (!res.ok) throw new Error(body.error || "The upload was interrupted");
-    offset = end;
-    onProgress(Math.round((offset / file.size) * 100));
-  }
-  const finished = await fetch("/api/class-recordings/upload/complete", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      parentId,
-      name: startBody.name,
-      object: startBody.object,
-      size: file.size,
-    }),
-  });
-  const finishBody = (await finished.json().catch(() => ({}))) as { error?: string };
-  if (!finished.ok) throw new Error(finishBody.error || "Could not save the recording");
-}
-
-async function sendRecordingZip(
-  file: File,
-  parentId: string | null,
-  onProgress: (name: string, progress: number) => void,
-): Promise<number> {
-  onProgress(file.name, 0);
-  const listed = await listRecordingZip(blobZipSource(file));
-  if (listed.recordings.length === 0) {
-    throw new Error("That zip has no MP4 recordings");
-  }
-  const folders = new Map<string, string | null>([["", parentId]]);
-  let saved = 0;
-  for (const [index, recording] of listed.recordings.entries()) {
-    const label = `${file.name} · ${recording.path}`;
-    onProgress(label, Math.round((index / listed.recordings.length) * 100));
-    const destination = await ensureZipFolders(parentId, recording.folders, folders);
-    const extracted = await recording.extract();
-    const upload = new File([extracted], recording.fileName, { type: "video/mp4" });
-    await sendRecording(upload, destination, (progress) => {
-      const overall = ((index + progress / 100) / listed.recordings.length) * 100;
-      onProgress(label, Math.round(overall));
-    });
-    saved += 1;
-  }
-  if (listed.skipped > 0) {
-    toast.message(
-      listed.skipped === 1
-        ? "Skipped 1 file in the zip that is not an MP4"
-        : `Skipped ${listed.skipped} files in the zip that are not MP4s`,
-    );
-  }
-  return saved;
-}
-
-async function ensureZipFolders(
-  rootId: string | null,
-  parts: string[],
-  cache: Map<string, string | null>,
-): Promise<string | null> {
-  let parentId = rootId;
-  let key = "";
-  for (const part of parts) {
-    key = key ? `${key}/${part}` : part;
-    const cached = cache.get(key);
-    if (cached !== undefined) {
-      parentId = cached;
-      continue;
-    }
-    const res = await fetch("/api/class-recordings/nodes", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ parentId, name: part, ensure: true }),
-    });
-    const body = (await res.json().catch(() => ({}))) as { id?: string; error?: string };
-    if (!res.ok || !body.id) throw new Error(body.error || "Could not create the folder");
-    cache.set(key, body.id);
-    parentId = body.id;
-  }
-  return parentId;
 }
