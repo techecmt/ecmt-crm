@@ -36,6 +36,7 @@ import {
   RegenerateDialog,
   useIssuedVersions,
 } from "@/components/certificates/certificate-dialogs";
+import { runBulkDownload } from "@/components/certificates/bulk-download";
 import { BatchListDialog } from "@/components/certificates/batch-list-dialog";
 import { Notice } from "@/components/certificates/certificates-page-client";
 import {
@@ -122,6 +123,7 @@ export function RosterPanel({
   const [regenerateId, setRegenerateId] = React.useState<string | null>(null);
   const [sendBackIds, setSendBackIds] = React.useState<string[] | null>(null);
   const [renameId, setRenameId] = React.useState<string | null>(null);
+  const [bulkPending, setBulkPending] = React.useState(false);
   const rosterKey = ["certificates", "roster", batch.id];
 
   const roster = useQuery({
@@ -237,6 +239,22 @@ export function RosterPanel({
   const pickedToSubmit = canWrite ? picked.filter(canSubmit) : [];
   const pickedToApprove = canApprove ? picked.filter(isSubmitted) : [];
   const pickedToGenerate = canIssue ? picked.filter(isReady) : [];
+  const issuedRows = React.useMemo(
+    () => rows.filter((r): r is IssuedRow => Boolean(r.issue_id)),
+    [rows],
+  );
+  const issuedIssueIds = React.useMemo(() => issuedRows.map((r) => r.issue_id), [issuedRows]);
+  const batchDownloadLabel = `${course.code}-${batch.code}`;
+  const bulkDownload = (mode: "certificate" | "marksheet" | "both") =>
+    runBulkDownload(
+      {
+        intakeId: batch.id,
+        issueIds: issuedIssueIds,
+        mode,
+        batchLabel: batchDownloadLabel,
+      },
+      setBulkPending,
+    );
 
   const sendBackRows = rows.filter((r) => sendBackIds?.includes(r.enrollment_id));
   const renameRow = rows.find((r) => r.enrollment_id === renameId);
@@ -261,45 +279,47 @@ export function RosterPanel({
           <ArrowLeft className="mr-1.5 h-4 w-4" />
           All batches
         </Button>
-        <div className="flex flex-col gap-3 lg:flex-row lg:items-end lg:justify-between lg:gap-6">
-          <div className="min-w-0">
-            <h2 className="flex flex-wrap items-baseline gap-x-3 gap-y-1 text-xl font-semibold tracking-tight">
-              <span className="font-mono">
+        <div className="flex flex-col gap-4">
+          <div className="min-w-0 max-w-full">
+            <h2 className="flex flex-wrap items-baseline gap-x-3 gap-y-1 text-xl font-semibold tracking-tight text-balance">
+              <span className="shrink-0 font-mono">
                 {course.code}-{batch.code}
               </span>
               {batch.label && batch.label !== `${course.code}-${batch.code}` ? (
-                <span className="text-base font-normal text-muted-foreground">{batch.label}</span>
+                <span className="min-w-0 text-base font-normal text-muted-foreground">{batch.label}</span>
               ) : null}
             </h2>
-            <dl className="mt-1.5 flex flex-wrap gap-x-5 gap-y-1 text-sm text-muted-foreground">
-              <div className="flex items-center gap-1.5">
+            <dl className="mt-2 grid max-w-3xl gap-2 text-sm text-muted-foreground">
+              <div className="min-w-0">
                 <dt className="sr-only">Course</dt>
-                <dd>{course.title}</dd>
+                <dd className="text-pretty leading-snug">{course.title}</dd>
               </div>
-              <div className="flex items-center gap-1.5">
-                <CalendarDays className="h-3.5 w-3.5" aria-hidden />
-                <dt className="sr-only">Dates</dt>
-                <dd>
-                  {formatDay(batch.start_date)} – {formatDay(batch.end_date)}
-                </dd>
-              </div>
-              <div className="flex items-center gap-1.5">
-                <Hash className="h-3.5 w-3.5" aria-hidden />
-                <dt className="sr-only">Certificate number format</dt>
-                <dd className="font-mono text-xs">{numberFormat(course.number_pattern, course.code, batch)}</dd>
+              <div className="flex min-w-0 flex-wrap items-center gap-x-5 gap-y-1">
+                <div className="flex items-center gap-1.5 whitespace-nowrap">
+                  <CalendarDays className="h-3.5 w-3.5 shrink-0" aria-hidden />
+                  <dt className="sr-only">Dates</dt>
+                  <dd>
+                    {formatDay(batch.start_date)} – {formatDay(batch.end_date)}
+                  </dd>
+                </div>
+                <div className="flex min-w-0 items-center gap-1.5">
+                  <Hash className="h-3.5 w-3.5 shrink-0" aria-hidden />
+                  <dt className="sr-only">Certificate number format</dt>
+                  <dd className="break-all font-mono text-xs">{numberFormat(course.number_pattern, course.code, batch)}</dd>
+                </div>
               </div>
             </dl>
           </div>
-          <div className="flex shrink-0 flex-wrap gap-2">
+          <div className="flex w-full min-w-0 flex-wrap items-center gap-2">
             {canWrite ? (
-              <Button variant="outline" onClick={() => setAddOpen(true)}>
-                <UserPlus className="mr-2 h-4 w-4" />
+              <Button variant="outline" className="shrink-0" onClick={() => setAddOpen(true)}>
+                <UserPlus className="mr-2 h-4 w-4 shrink-0" />
                 Add students
               </Button>
             ) : null}
             {course.is_graded && rows.length > 0 ? (
-              <Button variant="outline" onClick={() => setGridOpen(true)}>
-                <Grid3x3 className="mr-2 h-4 w-4" />
+              <Button variant="outline" className="shrink-0" onClick={() => setGridOpen(true)}>
+                <Grid3x3 className="mr-2 h-4 w-4 shrink-0" />
                 {canGrade ? "Enter grades" : "View grades"}
               </Button>
             ) : null}
@@ -318,6 +338,32 @@ export function RosterPanel({
                       {LIST_TITLES[kind]}
                     </DropdownMenuItem>
                   ))}
+                </DropdownMenuContent>
+              </DropdownMenu>
+            ) : null}
+            {counts.issued > 0 ? (
+              <DropdownMenu>
+                <DropdownMenuTrigger asChild>
+                  <Button variant="outline" disabled={bulkPending}>
+                    <Download className="h-4 w-4" aria-hidden />
+                    {bulkPending ? "Preparing…" : "Download PDFs"}
+                    <ChevronDown className="h-4 w-4 text-muted-foreground" aria-hidden />
+                  </Button>
+                </DropdownMenuTrigger>
+                <DropdownMenuContent align="end" className="max-w-xs">
+                  <DropdownMenuItem onSelect={() => bulkDownload("certificate")}>
+                    One PDF — all certificates ({counts.issued})
+                  </DropdownMenuItem>
+                  {course.is_graded ? (
+                    <>
+                      <DropdownMenuItem onSelect={() => bulkDownload("marksheet")}>
+                        One PDF — all mark sheets ({counts.issued})
+                      </DropdownMenuItem>
+                      <DropdownMenuItem onSelect={() => bulkDownload("both")}>
+                        One PDF — certificate then mark sheet per student ({counts.issued})
+                      </DropdownMenuItem>
+                    </>
+                  ) : null}
                 </DropdownMenuContent>
               </DropdownMenu>
             ) : null}
